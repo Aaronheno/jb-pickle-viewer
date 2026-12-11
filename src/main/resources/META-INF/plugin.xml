@@ -1,0 +1,45 @@
+<idea-plugin>
+  <id>io.github.aaronheno.pickleviewer</id>
+  <name>Pickle &amp; NumPy Viewer</name>
+  <vendor>Aaronheno</vendor>
+  <description><![CDATA[
+    <p>A read-only viewer for Python pickle files and NumPy arrays: <code>.pkl</code>, <code>.pickle</code>,
+    <code>.joblib</code>, <code>.npy</code> and <code>.npz</code>. Open the file and it is shown straight away; no
+    Python interpreter or project setup is needed.</p>
+    <p><b>Pickles are never executed.</b> The viewer reads the pickle opcodes itself (protocols 0 to 5) and shows the
+    structure as a tree: dicts, lists, tuples, sets, numbers, strings and bytes, and objects as their class name with
+    the arguments and state they were saved with. Nothing is imported, called or turned into a live object.</p>
+    <ul>
+      <li>A summary at the top lists every global the pickle references and warns when one of them can run code or
+      reach the system when the file is loaded (for example <code>os.system</code>, <code>subprocess</code>,
+      <code>builtins.eval</code>). A reference is not proof that a file is malicious.</li>
+      <li>NumPy arrays inside pickles show their dtype, shape and first values. pandas DataFrames and Series are named,
+      with column names where they can be read. scikit-learn estimators show their parameters.</li>
+      <li>joblib files: plain, with arrays stored after the pickle, and zlib or gzip compressed.</li>
+      <li><code>.npy</code>: header (format versions 1 to 3, byte order, structured dtypes, Fortran order), a paged
+      table for numeric, boolean and fixed-width string arrays, and min, max and mean for arrays up to 10 million
+      values. Large files are read page by page, not loaded whole.</li>
+      <li><code>.npz</code>: lists the arrays and opens the one you select.</li>
+      <li><code>.pkl</code> files that are text (Apple's Pkl configuration language) are left to their own editor.</li>
+    </ul>
+    <p>Not supported in this version: rebuilding pandas DataFrames as a table, joblib files compressed with bz2, xz,
+    lzma or lz4, out-of-band pickle buffers (they are not stored in the file), editing, and PyTorch
+    <code>.pt</code> files.</p>
+  ]]></description>
+  <change-notes><![CDATA[
+    <p>0.1.0: first release. Read-only viewer for pickle, joblib, .npy and .npz files with a safety summary.</p>
+  ]]></change-notes>
+  <depends>com.intellij.modules.platform</depends>
+  <extensions defaultExtensionNs="com.intellij">
+    <fileType name="Python Pickle" implementationClass="io.github.aaronheno.pickleviewer.ViewerFileType" fieldName="PICKLE"
+              extensions="pkl;pickle"/>
+    <fileType name="Joblib" implementationClass="io.github.aaronheno.pickleviewer.ViewerFileType" fieldName="JOBLIB"
+              extensions="joblib"/>
+    <fileType name="NumPy Array" implementationClass="io.github.aaronheno.pickleviewer.ViewerFileType" fieldName="NPY"
+              extensions="npy"/>
+    <fileType name="NumPy Archive" implementationClass="io.github.aaronheno.pickleviewer.ViewerFileType" fieldName="NPZ"
+              extensions="npz"/>
+    <fileTypeOverrider implementation="io.github.aaronheno.pickleviewer.PklContentOverrider"/>
+    <fileEditorProvider implementation="io.github.aaronheno.pickleviewer.ViewerEditorProvider"/>
+  </extensions>
+</idea-plugin>

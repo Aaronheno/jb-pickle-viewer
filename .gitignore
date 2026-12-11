@@ -1,0 +1,8 @@
+.gradle/
+build/
+.intellijPlatform/
+.idea/
+node_modules/
+*.class
+out/
+build.log
