@@ -40,22 +40,14 @@ public final class ViewerEditorProvider implements FileEditorProvider, DumbAware
 
   @Override public @NotNull FileEditorPolicy getPolicy() { return FileEditorPolicy.HIDE_DEFAULT_EDITOR; }
 
-  /** Whether the file's bytes are a pickle (or a compressed one). Reads at most the first 4 KB and the last byte; cached per file version. */
+  /** Whether the file's bytes are a pickle (or a compressed one). Reads at most the first 4 KB; cached per file version. */
   static boolean isPickle(VirtualFile file) {
     long stamp = file.getModificationStamp(), length = file.getLength();
     long[] cached = file.getUserData(SNIFFED);
     if (cached != null && cached[0] == stamp && cached[1] == length) return cached[2] == 1;
     boolean pickle;
     try (InputStream in = file.getInputStream()) {
-      byte[] head = in.readNBytes(Formats.HEAD);
-      int last = -1;
-      if (length <= head.length) {
-        if (head.length > 0) last = head[head.length - 1] & 0xff;
-      } else {
-        in.skipNBytes(length - 1 - head.length);
-        last = in.read();
-      }
-      pickle = Formats.isPickle(Formats.sniff(head, length, last));
+      pickle = Formats.isPickle(Formats.sniff(in.readNBytes(Formats.HEAD), length));
     } catch (IOException | RuntimeException e) {
       pickle = false;
     }

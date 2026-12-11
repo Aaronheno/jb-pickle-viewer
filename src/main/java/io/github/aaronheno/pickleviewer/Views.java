@@ -1,6 +1,7 @@
 package io.github.aaronheno.pickleviewer;
 
 import com.intellij.icons.AllIcons;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.util.text.StringUtil;
 import com.intellij.ui.ColoredListCellRenderer;
 import com.intellij.ui.ColoredTreeCellRenderer;
@@ -51,7 +52,11 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /** The Swing side: builds the pickle tree, the array table and the archive list from what the core read. */
@@ -121,29 +126,70 @@ final class Views {
 
   // ----- pickles
 
+  /** The first three names, and how many more. */
+  private static String names(List<Global> list) {
+    return list.stream().limit(3).map(Global::toString).collect(Collectors.joining(", "))
+        + (list.size() > 3 ? " and " + (list.size() - 3) + " more" : "");
+  }
+
   static Shown pickle(Formats.PickleContent pc) {
-    PickleParser.Result r = pc.result();
+    PickleParser.Result r = pc.result(), plain = pc.plain();
+    // Names only pickle.load reaches: it reads the bytes after joblib arrays as opcodes.
+    Set<Global> hidden = plain == null ? Set.of()
+        : plain.globals.stream().filter(g -> !r.globals.contains(g)).collect(Collectors.toCollection(LinkedHashSet::new));
     List<Global> globals = new ArrayList<>(r.globals);
-    globals.sort(Comparator.comparing(g -> Safety.reason(g) == null)); // risky first, otherwise in order of appearance
-    List<Global> risky = globals.stream().filter(g -> Safety.reason(g) != null).toList();
+    globals.addAll(hidden);
+    Map<Global, String> reasons = new HashMap<>(r.reasons); // worked out while reading, not here on the UI thread
+    if (plain != null) reasons.putAll(plain.reasons);
+    globals.sort(Comparator.comparing(g -> !reasons.containsKey(g))); // risky first, otherwise in order of appearance
+    List<Global> risky = globals.stream().filter(g -> reasons.containsKey(g) && !hidden.contains(g)).toList();
+    List<Global> hiddenRisky = globals.stream().filter(g -> reasons.containsKey(g) && hidden.contains(g)).toList();
+    boolean unchecked = plain != null && (plain.viewerLimit || plain.globalsCut);
 
     JPanel top = new JPanel(new VerticalLayout(0));
     if (pc.origin() != null) top.add(banner(EditorNotificationPanel.Status.Info, pc.origin()));
     if (!risky.isEmpty()) {
-      String names = risky.stream().limit(3).map(Global::toString).collect(Collectors.joining(", "))
-          + (risky.size() > 3 ? " and " + (risky.size() - 3) + " more" : "");
       top.add(banner(EditorNotificationPanel.Status.Warning,
-          "References names that can run code or reach the system when loaded: " + names + ". Load it only if you trust its source."));
-    } else {
-      top.add(banner(EditorNotificationPanel.Status.Info,
-          "References nothing known to run code. Loading any pickle still calls the constructors it names, so load only trusted files."));
+          "References names that can run code or reach the system when loaded: " + names(risky) + ". Load it only if you trust its source."));
     }
-    if (r.extensionCodes > 0) {
-      top.add(banner(EditorNotificationPanel.Status.Warning, "Uses " + r.extensionCodes
+    if (!hiddenRisky.isEmpty()) {
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Read with pickle.load instead of joblib.load, this file would also reference "
+          + "names that can run code or reach the system: " + names(hiddenRisky) + ". Load it only if you trust its source."));
+    } else if (!hidden.isEmpty()) {
+      top.add(banner(EditorNotificationPanel.Status.Info,
+          "Read with pickle.load instead of joblib.load, this file would also reference " + names(List.copyOf(hidden)) + "."));
+    }
+    if (unchecked) {
+      top.add(banner(EditorNotificationPanel.Status.Warning, "The bytes after this file's joblib arrays were not checked as pickle code, "
+          + "which is how pickle.load would read them. Load it only if you trust its source."));
+    }
+    int extensionCodes = Math.max(r.extensionCodes, plain == null ? 0 : plain.extensionCodes);
+    int computedCalls = Math.max(r.computedCalls, plain == null ? 0 : plain.computedCalls);
+    int cutNames = Math.max(r.cutNames, plain == null ? 0 : plain.cutNames);
+    boolean warned = !risky.isEmpty() || !hiddenRisky.isEmpty() || unchecked || extensionCodes > 0 || computedCalls > 0 || r.globalsCut
+        || cutNames > 0;
+    if (!warned && r.error != null) {
+      // pickle.load may read on where this viewer stopped, so nothing can be said about the rest.
+      top.add(banner(EditorNotificationPanel.Status.Warning, String.format(
+          "Reading stopped at byte %,d, so the names after it are not checked. Load it only if you trust its source.", r.bytesRead)));
+    } else if (!warned) {
+      top.add(banner(EditorNotificationPanel.Status.Info,
+          "Found no reference the viewer knows to run code. That is not proof the file is safe to load."));
+    }
+    if (extensionCodes > 0) {
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Uses " + extensionCodes
           + " copyreg extension code(s), which name globals this viewer cannot see. Treat the file as untrusted."));
     }
+    if (computedCalls > 0) {
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Calls " + computedCalls + " value(s) that are not named globals, such as "
+          + "the result of another call: what they run is only known by loading the file. Treat the file as untrusted."));
+    }
+    if (cutNames > 0) {
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Names " + cutNames + " global(s) longer than this viewer keeps, so only "
+          + "their start was checked. Treat the file as untrusted."));
+    }
     if (r.globalsCut) {
-      top.add(banner(EditorNotificationPanel.Status.Warning, "Names more than 100,000 different globals; only the first are listed. Treat the file as untrusted."));
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Names more than 100,000 different globals; not all are listed. Treat the file as untrusted."));
     }
     if (r.error != null) top.add(banner(EditorNotificationPanel.Status.Error, r.error));
     if (r.trailing != null) top.add(banner(EditorNotificationPanel.Status.Info, r.trailing));
@@ -172,10 +218,11 @@ final class Views {
       list.setCellRenderer(new ColoredListCellRenderer<>() {
         @Override
         protected void customizeCellRenderer(@NotNull JList<? extends Global> l, Global g, int index, boolean selected, boolean focus) {
-          String reason = Safety.reason(g);
+          String reason = reasons.get(g);
           setIcon(reason != null ? AllIcons.General.Warning : AllIcons.Nodes.Class);
           append(g.toString(), reason != null ? SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES : SimpleTextAttributes.REGULAR_ATTRIBUTES);
           if (reason != null) append("   " + reason, SimpleTextAttributes.GRAYED_ATTRIBUTES);
+          if (hidden.contains(g)) append("   only when read with pickle.load", SimpleTextAttributes.GRAYED_ATTRIBUTES);
         }
       });
       list.setVisibleRowCount(Math.min(6, globals.size()));
@@ -188,7 +235,10 @@ final class Views {
     Tree tree = new Tree(new PickleTreeModel(r.root));
     tree.setCellRenderer(new NodeRenderer());
     tree.setRootVisible(true);
-    TreeUtil.expand(tree, 2);
+    // The second level only while it stays small: through the memo, a few bytes can list one big container many times.
+    long secondLevel = 0;
+    for (int i = 0; i < r.root.childCount(); i++) secondLevel += r.root.children.get(i).value().childCount();
+    TreeUtil.expand(tree, secondLevel <= 1000 ? 2 : 1);
     TreeSpeedSearch.installOn(tree, false, path -> path.getLastPathComponent() instanceof Row row ? row.text() : "");
 
     JPanel root = new JPanel(new BorderLayout());
@@ -278,6 +328,8 @@ final class Views {
     if (statsText != null) top.add(hint(statsText));
     if (h.shape().length > 2) top.add(hint("More than two dimensions: rows are the first axis, the other axes are flattened into columns."));
     if (h.shape().length > 1 && h.cols() > MAX_COLS) top.add(hint(String.format("Showing the first %d of %,d columns.", MAX_COLS, h.cols())));
+    long named = h.dtype().fields == null ? 0 : h.dtype().fields.stream().filter(f -> !f.name().isEmpty()).count();
+    if (h.shape().length <= 1 && named > MAX_COLS) top.add(hint(String.format("Showing the first %d of %,d fields.", MAX_COLS, named)));
 
     PageModel model = new PageModel(d.columns(MAX_COLS), firstPage);
     JBTable table = new JBTable(model);
@@ -391,8 +443,8 @@ final class Views {
       protected void customizeCellRenderer(@NotNull JList<? extends Npz.Member> l, Npz.Member m, int index, boolean selected, boolean focus) {
         setIcon(m.header() != null ? AllIcons.Nodes.DataTables : AllIcons.General.Error);
         append(m.name());
-        append("   " + (m.header() != null ? m.header().dtype().name() + " " + m.header().shapeText() : "not an array"),
-            SimpleTextAttributes.GRAYED_ATTRIBUTES);
+        append("   " + (m.header() != null ? m.header().dtype().name() + " " + m.header().shapeText()
+            : Npz.NOT_READ.equals(m.problem()) ? "opens when selected" : "not an array"), SimpleTextAttributes.GRAYED_ATTRIBUTES);
       }
     });
     JBLoadingPanel right = new JBLoadingPanel(new BorderLayout(), host);
@@ -412,17 +464,18 @@ final class Views {
         right.revalidate();
         right.repaint();
       };
-      if (m.header() == null) {
+      if (m.header() == null && !Npz.NOT_READ.equals(m.problem())) {
         right.add(error(m.name() + " is not a readable .npy array: " + m.problem()).component());
         shown.run();
         return;
       }
-      host.background(() -> prepare(Formats.openArray(m.header(), npz.opener(m), m.entry().getSize())), p -> {
+      host.background(() -> prepare(Formats.openArray(npz.header(m), npz.opener(m), m.entry().getSize())), p -> {
         if (gen != generation[0]) {
           closeQuietly(p.content());
           return;
         }
-        closeQuietly(current[0]);
+        Closeable previous = current[0]; // its page may still be loading, and close() waits for that: not on the UI thread
+        ApplicationManager.getApplication().executeOnPooledThread(() -> closeQuietly(previous));
         current[0] = p.content();
         right.add(build(p, host).component());
         shown.run();

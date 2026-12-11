@@ -21,7 +21,11 @@ final class Known {
   }
 
   static boolean isJoblibWrapper(PNode obj) {
-    return obj.kind == Kind.OBJECT && obj.cls != null && obj.cls.endsWith("numpy_pickle.NumpyArrayWrapper");
+    return obj.kind == Kind.OBJECT && isJoblibWrapper(obj.cls);
+  }
+
+  static boolean isJoblibWrapper(String cls) {
+    return cls != null && cls.endsWith("numpy_pickle.NumpyArrayWrapper");
   }
 
   /** Called after REDUCE/NEWOBJ/INST/OBJ built {@code obj} from {@code callable(*args)}. */
@@ -92,7 +96,17 @@ final class Known {
           dt = dt.withUnit(new String(unit, java.nio.charset.StandardCharsets.US_ASCII));
         }
       }
-      if (dt.kind == 'V' && s.size() > 5) dt = structured(dt, s.get(3), s.get(4));
+      // NumPy takes the item size of S, U and V dtypes from the state ('S1' can become |S5), and whether items are objects
+      // from the flags, which joblib.load then reads as a nested pickle. A state this viewer cannot match is not used.
+      boolean flexible = "SUV".indexOf(dt.kind) >= 0;
+      if (flexible && s.size() > 5 && s.get(5).value instanceof Long n && n >= 0 && n <= Integer.MAX_VALUE) dt = dt.withSize(n.intValue());
+      else if (flexible) dt = null;
+      if (dt != null && dt.kind == 'V' && s.size() > 5) dt = structured(dt, s.get(3), s.get(4));
+      if (dt == null || s.size() < 8 || !(s.get(7).value instanceof Long flags) || ((flags & 1) != 0) != dt.hasObject()) {
+        obj.value = null;
+        obj.note = "this viewer cannot read the dtype's pickled state";
+        return;
+      }
       obj.value = dt;
       obj.label = "dtype('" + (dt.big ? dt.descr() : dt.name()) + "')";
     } else if ("_reconstruct".equals(numpyMember(obj.cls)) && (s.size() == 5 || s.size() == 4)) {
@@ -149,7 +163,7 @@ final class Known {
   static long[] ints(PNode n) {
     if (n == null) return null;
     if (n.kind == Kind.INT && n.value instanceof Number num) return new long[]{num.longValue()};
-    if (n.kind != Kind.TUPLE && n.kind != Kind.LIST) return null;
+    if (n.kind != Kind.TUPLE && n.kind != Kind.LIST || n.childCount() != n.size) return null; // not all items kept
     List<PNode> items = n.items();
     long[] out = new long[items.size()];
     for (int i = 0; i < out.length; i++) {
@@ -171,10 +185,12 @@ final class Known {
     obj.label = "numpy.ndarray";
     obj.note = (dt == null ? "unrecognised dtype" : dt.name()) + (shape == null ? "" : ", shape " + shapeText(shape))
         + (fortran ? ", Fortran order" : "");
-    List<Entry> kids = new ArrayList<>();
     if (data.kind == Kind.LIST) {
-      kids.addAll(data.children());
-    } else if (data.kind == Kind.TEXT) {
+      obj.children = data.children(); // shared, not copied: a crafted file builds thousands of arrays from one long list
+      return;
+    }
+    List<Entry> kids = new ArrayList<>();
+    if (data.kind == Kind.TEXT) {
       kids.add(new Entry("values", data));
     } else if (data.value instanceof byte[] b && dt != null && shape != null && dt.size > 0) {
       preview(kids, dt, shape, fortran, b, data.size);
@@ -185,7 +201,7 @@ final class Known {
   private static String cell(DType dt, byte[] b, long index) {
     if (index >= b.length / dt.size) return "?";
     String v = dt.format(b, (int) index * dt.size);
-    return dt.kind == 'U' ? PNode.repr(v, 60) : dt.kind == 'S' ? "b'" + v + "'" : v;
+    return dt.kind == 'U' ? PNode.repr(v, 60) : dt.kind == 'S' ? "b'" + (v.length() > 60 ? v.substring(0, 60) + "…" : v) + "'" : v;
   }
 
   private static void preview(List<Entry> kids, DType dt, long[] shape, boolean fortran, byte[] b, long totalBytes) {

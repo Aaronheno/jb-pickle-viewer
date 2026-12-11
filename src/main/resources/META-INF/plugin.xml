@@ -12,13 +12,16 @@
     <ul>
       <li>A summary at the top lists every global the pickle references and warns when one of them can run code or
       reach the system when the file is loaded (for example <code>os.system</code>, <code>subprocess</code>,
-      <code>builtins.eval</code>). A reference is not proof that a file is malicious.</li>
+      <code>builtins.eval</code>). A file with joblib arrays is also read the way <code>pickle.load</code> reads it, and
+      names that only that reading reaches are listed too. The summary says the rest was not checked when the viewer
+      stops reading early, and when it meets a joblib array that it recognises it cannot follow. The check is a list of known names plus a few rules, not a guarantee: when it finds
+      nothing, that is not proof the file is safe to load. A reference is not proof that a file is malicious.</li>
       <li>NumPy arrays inside pickles show their dtype, shape and first values. pandas DataFrames and Series are named,
       with column names where they can be read. scikit-learn estimators show their parameters.</li>
       <li>joblib files: plain, with arrays stored after the pickle, and zlib or gzip compressed.</li>
       <li><code>.npy</code>: header (format versions 1 to 3, byte order, structured dtypes, Fortran order), a paged
-      table for numeric, boolean and fixed-width string arrays, and min, max and mean for arrays up to 10 million
-      values. Large files are read page by page, not loaded whole.</li>
+      table for numeric, boolean and fixed-width string arrays, and min, max and mean for numeric arrays up to 10
+      million values. Large files are read page by page, not loaded whole.</li>
       <li><code>.npz</code>: lists the arrays and opens the one you select.</li>
       <li><code>.pkl</code> files that are text (Apple's Pkl configuration language) are left to their own editor.</li>
     </ul>
@@ -27,6 +30,19 @@
     <code>.pt</code> files.</p>
   ]]></description>
   <change-notes><![CDATA[
+    <p>0.1.1: The safety summary now also covers joblib files that are loaded with pickle.load: names that only
+    pickle.load would reach are listed, with a warning when they can run code. When the viewer stops reading early, or
+    meets a joblib array that it recognises it cannot follow, it says the rest was not checked instead of calling the
+    file safe. It also looks for calls of an object that the file itself builds, dotted names that pass through a module
+    or builtin on its list, names too long to check in full, copyreg extension codes and files with more than 100,000
+    globals, and warns when it finds them. It reads NumPy arrays with object fields as the pickles they are. The check
+    is a list of known names plus a few rules: when it finds nothing, it now says that this is not proof the file is
+    safe to load.
+    Memory use is now bounded for pickles that hold more than a million values on the stack or in the memo, attach one
+    value millions of times, build thousands of arrays from one list or hold millions of long strings, for arrays of long
+    byte strings, for .npy headers over 1 MB and for .npz archives whose headers add up to more than 4 MB. Closing the
+    viewer stops a long read of a compressed array or an archive listing. Wide arrays and large archives
+    open faster.</p>
     <p>0.1.0: first release. Read-only viewer for pickle, joblib, .npy and .npz files with a safety summary.</p>
   ]]></change-notes>
   <depends>com.intellij.modules.platform</depends>

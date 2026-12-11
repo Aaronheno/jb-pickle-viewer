@@ -12,13 +12,16 @@ import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Reads pickle opcode streams (protocols 0 to 5) into a tree of {@link PNode}s. This is a description, not an
@@ -35,6 +38,15 @@ public final class PickleParser {
     public long keepBytesTotal = 64L << 20;
     public int keepChars = 1_000;
     public int maxPickles = 100;
+    /** Read the raw array bytes joblib.load reads after a top-level NumpyArrayWrapper; off for pickles np.load reads. */
+    public boolean joblibArrays = true;
+    /** Values on the opcode stack at once, and values kept for reuse (the memo): past either, reading stops. */
+    // shortcut: a real pickle with over a million memoized objects (a pandas 2 object column of a million distinct strings) is
+    // only checked up to there, keep the memo in a compact array and raise maxMemo if such files turn up.
+    public int maxStack = 1_000_000;
+    public int maxMemo = 1_000_000;
+    /** Past this many characters of kept text (strings and global names), each new one keeps only a short prefix. */
+    public long keepCharsTotal = 32L << 20;
   }
 
   public static final class Result {
@@ -54,16 +66,36 @@ public final class PickleParser {
     public int outOfBandBuffers;
     /** Extension-registry codes: they name a global this viewer cannot see. */
     public int extensionCodes;
+    /** Calls of an object the file itself builds (the result of another call, say): what they run is only known by running the pickle. */
+    public int computedCalls;
     public boolean globalsCut;
+    /** Globals whose module or name is longer than this viewer keeps: only their start was checked. */
+    public int cutNames;
+    /** Why each risky name in {@link #globals} is risky ({@link Safety#reason}), worked out once while reading. */
+    public final Map<Global, String> reasons = new HashMap<>();
+    /** Top-level joblib arrays whose raw bytes were read the way joblib.load reads them; pickle.load reads them as opcodes. */
+    public int joblibArrays;
+    /**
+     * True when reading stopped on one of this viewer's own limits, or on a value only running the pickle would give,
+     * rather than on invalid data: pickle.load may read on from there.
+     */
+    public boolean viewerLimit;
     public final Set<Global> globals = new LinkedHashSet<>();
     int nodes;
+    long entries;
     long keptBytes;
+    long keptChars;
     int scanAttached;
     long op0;
   }
 
   static final class BadPickle extends IOException {
     BadPickle(String message) { super(message); }
+  }
+
+  /** Reading stops here for this viewer's own reasons, not because the data is invalid: see {@link Result#viewerLimit}. */
+  static final class ViewerLimit extends IOException {
+    ViewerLimit(String message) { super(message); }
   }
 
   /** Counts bytes and refuses lengths that run past the known end of the input. */
@@ -123,7 +155,13 @@ public final class PickleParser {
   }
 
   private static final Object MARK = new Object();
-  private static final int MAX_LINE = 64 * 1024, SCAN_ATTACH = 200_000, SCAN_CHILDREN = 64, MAX_GLOBALS = 100_000;
+  private static final int MAX_LINE = 64 * 1024, SCAN_ATTACH = 200_000, SCAN_CHILDREN = 64, MAX_GLOBALS = 100_000, SHORT_TEXT = 100;
+  /** Past MAX_GLOBALS, names that can run code still get this many places, so the summary can name them. */
+  private static final int FLAGGED_RESERVE = 1_000;
+  private static final String UNFOLLOWED = "joblib.load may read a joblib array here in a way this viewer does not follow";
+  private static final Pattern RECONSTRUCT = Pattern.compile("copy_?reg\\.(_reconstructor|__newobj__|__newobj_ex__)");
+  /** Told by the last part of the name: re.copyreg._reconstructor and argparse.Namespace.__new__ are the same functions. */
+  private static final Set<String> MAKES_INSTANCE = Set.of("_reconstructor", "__newobj__", "__newobj_ex__", "__new__");
 
   private final In in;
   private final Limits lim;
@@ -133,6 +171,8 @@ public final class PickleParser {
   private final HashMap<Long, PNode> memo = new HashMap<>();
   private final PNode elided;
   private final int depth;
+  /** Where the last FRAME ends: joblib.load reads array bytes from the file itself, which is already past the frame. */
+  private long frameEnd;
 
   private PickleParser(In in, Limits lim, Result r, int depth) {
     this.in = in;
@@ -158,7 +198,7 @@ public final class PickleParser {
           roots.add(vm.run());
           vm = null;
         } catch (IOException e) {
-          if (roots.isEmpty() || e instanceof InterruptedIOException) throw e;
+          if (roots.isEmpty() || e instanceof InterruptedIOException || e instanceof ViewerLimit) throw e;
           vm = null;
           r.trailing = String.format("The data after byte %,d is not another pickle (%s), so it is not shown.", start,
               e instanceof EOFException ? "it ends early" : e.getMessage());
@@ -169,22 +209,35 @@ public final class PickleParser {
         r.trailing = String.format("Only the first %d pickles in this file are shown.", lim.maxPickles);
       }
     } catch (InterruptedIOException e) {
+      r.viewerLimit = true;
       r.error = "Reading was cancelled.";
     } catch (EOFException e) {
       r.truncated = true;
       r.error = String.format("The data ends at byte %,d before the pickle is complete; the file is probably truncated.", in.pos);
     } catch (BadPickle e) {
       r.error = String.format("Not a valid pickle: %s (opcode at byte %,d).", e.getMessage(), r.op0);
+    } catch (ViewerLimit e) {
+      r.viewerLimit = true;
+      r.error = String.format("%s, so this viewer stopped reading at byte %,d.", e.getMessage(), r.op0);
     } catch (IOException e) {
+      r.viewerLimit = true;
       r.error = "Could not read the file: " + e.getMessage();
     } catch (RuntimeException e) {
+      r.viewerLimit = true; // not a known kind of invalid data, so nothing says pickle.load stops here too
       r.error = String.format("Not a valid pickle: %s (opcode at byte %,d).", e, r.op0);
     }
     r.pickles = roots.size();
     if (vm != null) {
       PNode partial = PNode.text("incomplete pickle: the values read before the problem");
       int i = 0;
-      for (Object o : vm.stack) if (o instanceof PNode n) partial.children().add(new Entry("stack[" + i++ + "]", n));
+      for (Object o : vm.stack) {
+        if (!(o instanceof PNode n)) continue;
+        if (i == lim.maxChildren) {
+          partial.note = String.format("the first %,d are shown", i);
+          break;
+        }
+        partial.children().add(new Entry("stack[" + i++ + "]", n));
+      }
       roots.add(partial);
     }
     if (roots.size() == 1) {
@@ -210,15 +263,18 @@ public final class PickleParser {
           if (p > 5) throw new BadPickle("unsupported pickle protocol " + p);
           r.protocol = Math.max(r.protocol, p);
         }
-        case 0x95 -> in.le(8); // FRAME only groups opcodes; they are read as usual
+        case 0x95 -> { // FRAME only groups opcodes; they are read as usual
+          long length = in.le(8);
+          frameEnd = in.pos + length;
+        }
         case '.' -> { return pop(); }
-        case '(' -> stack.add(MARK);
+        case '(' -> push(MARK);
         case '0' -> {
           if (!stack.isEmpty() && stack.get(stack.size() - 1) == MARK) stack.remove(stack.size() - 1);
           else pop();
         }
         case '1' -> popMark();
-        case '2' -> push(top());
+        case '2' -> push(reused(top()));
         case 'N' -> push(node(Kind.NONE, null));
         case 0x88 -> push(node(Kind.BOOL, true));
         case 0x89 -> push(node(Kind.BOOL, false));
@@ -297,12 +353,17 @@ public final class PickleParser {
           for (PNode v : popMark()) member(f, v);
           push(f);
         }
-        case 'c' -> push(global(utf8(strictLine()), utf8(strictLine())));
+        case 'c' -> push(globalLines());
         case 0x93 -> {
           PNode name = pop();
           PNode module = pop();
-          if (module.str() == null || name.str() == null) throw new BadPickle("STACK_GLOBAL needs a module name and a name, both strings");
-          push(global(module.str(), name.str()));
+          if (module.str() == null || name.str() == null) {
+            // A call's result, a global (builtins.__name__), a persistent or extension reference, or a value not kept may be
+            // a string once the pickle runs.
+            if (computed(module) || computed(name)) throw new ViewerLimit("A STACK_GLOBAL takes its name from a value only running the pickle gives");
+            throw new BadPickle("STACK_GLOBAL needs a module name and a name, both strings");
+          }
+          push(global(module.str(), name.str(), module.cut || name.cut));
         }
         case 'R', 0x81 -> {
           PNode args = pop();
@@ -318,7 +379,7 @@ public final class PickleParser {
           push(obj);
         }
         case 'i' -> {
-          PNode g = global(utf8(strictLine()), utf8(strictLine()));
+          PNode g = globalLines();
           push(call(g, container(Kind.TUPLE, popMark())));
         }
         case 'o' -> {
@@ -354,7 +415,11 @@ public final class PickleParser {
 
   // ----- stack and memo
 
-  private void push(PNode n) { stack.add(n); }
+  /** Pushes a value or MARK. */
+  private void push(Object o) throws ViewerLimit {
+    if (stack.size() >= lim.maxStack) throw new ViewerLimit(String.format("The pickle stacks more than %,d values at once", lim.maxStack));
+    stack.add(o);
+  }
 
   private PNode top() throws BadPickle {
     if (stack.isEmpty() || stack.get(stack.size() - 1) == MARK) throw new BadPickle("stack underflow");
@@ -382,25 +447,46 @@ public final class PickleParser {
     return items;
   }
 
-  private PNode get(long key) throws BadPickle {
+  private PNode get(long key) throws IOException {
     PNode n = memo.get(key);
     if (n == null) throw new BadPickle("memo entry " + key + " is missing");
+    return reused(n);
+  }
+
+  /**
+   * {@code n}, fetched again by GET or DUP. Where joblib.load reads arrays, a second reference to a NumpyArrayWrapper (or to
+   * something made from one) is a value joblib.load and this viewer see differently: it keeps the wrapper, this viewer has
+   * turned it into its array. The class itself may be reused. joblib never writes this, so the rest is not followed.
+   */
+  private PNode reused(PNode n) throws ViewerLimit {
+    if (depth == 0 && lim.joblibArrays && n.kind != Kind.GLOBAL && (n.mayWrap || n.kind == Kind.ARRAY && Known.isJoblibWrapper(n.cls))) {
+      throw new ViewerLimit(UNFOLLOWED);
+    }
     return n;
   }
 
-  private void put(long key) throws BadPickle {
+  private void put(long key) throws IOException {
     PNode v = top();
-    // Past the node budget only what later opcodes may need is kept: names (for STACK_GLOBAL), classes and dtypes.
-    boolean keep = !r.scanOnly || v.kind == Kind.STR || v.kind == Kind.GLOBAL || v.value instanceof DType;
+    if (memo.size() >= lim.maxMemo && !memo.containsKey(key)) {
+      throw new ViewerLimit(String.format("The pickle keeps more than %,d values for reuse", lim.maxMemo));
+    }
+    // Past the node budget only what later opcodes may need is kept: names (for STACK_GLOBAL), classes, dtypes and joblib wrappers.
+    boolean keep = !r.scanOnly || v.kind == Kind.STR || v.kind == Kind.GLOBAL || v.value instanceof DType || v.mayWrap;
     memo.put(key, keep ? v : elided);
   }
 
   private static long memoKey(byte[] line) throws BadPickle {
     try {
-      return Long.parseLong(ascii(line).trim());
+      // Python's int() also takes underscores between digits: refusing them would stop where pickle.load reads on.
+      return Long.parseLong(ascii(line).trim().replace("_", ""));
     } catch (NumberFormatException e) {
       throw new BadPickle("bad memo index");
     }
+  }
+
+  /** True for values whose Python value is only known once the pickle runs. */
+  private static boolean computed(PNode n) {
+    return n.kind == Kind.OBJECT || n.kind == Kind.ARRAY || n.kind == Kind.TEXT || n.kind == Kind.GLOBAL;
   }
 
   // ----- values
@@ -413,10 +499,13 @@ public final class PickleParser {
   }
 
   private void add(PNode parent, String key, PNode child) {
+    if (child.mayWrap) parent.mayWrap = true; // even when the entry itself is not kept
     List<Entry> c = parent.children();
     if (c.size() >= lim.maxChildren) return;
     // Past the node budget, only small new structures are kept (enough to read joblib array headers), within a reserve.
     if (r.scanOnly && (!parent.scan || c.size() >= SCAN_CHILDREN || ++r.scanAttached > SCAN_ATTACH)) return;
+    // One value attached many times (DUP, the memo) costs an entry each time but no node: entries count against the budget too.
+    if (++r.entries > 4L * lim.maxNodes) r.scanOnly = true;
     c.add(new Entry(key, child));
   }
 
@@ -426,6 +515,7 @@ public final class PickleParser {
   }
 
   private void setItem(PNode dict, PNode k, PNode v) {
+    if (k.mayWrap) dict.mayWrap = true;
     add(dict, k.inline(100), v);
     dict.size++;
   }
@@ -446,11 +536,29 @@ public final class PickleParser {
     return c;
   }
 
-  private PNode global(String module, String name) {
+  /** GLOBAL and INST: a module line and a name line, kept like other text. */
+  private PNode globalLines() throws IOException {
+    String module = utf8(strictLine()), name = utf8(strictLine());
+    String m = keep(module), n = keep(name);
+    return global(m, n, m.length() < module.length() || n.length() < name.length());
+  }
+
+  private PNode global(String module, String name, boolean cut) {
     Global g = new Global(module, name);
-    if (r.globals.size() < MAX_GLOBALS) r.globals.add(g);
-    else if (!r.globals.contains(g)) r.globalsCut = true;
-    return node(Kind.GLOBAL, g);
+    if (cut) r.cutNames++;
+    if (!r.globals.contains(g)) {
+      String why = Safety.reason(g); // once per name, on this reading thread rather than in the view
+      int size = r.globals.size();
+      if (size < MAX_GLOBALS || size < MAX_GLOBALS + FLAGGED_RESERVE && why != null) {
+        r.globals.add(g);
+        if (why != null) r.reasons.put(g, why);
+      } else {
+        r.globalsCut = true;
+      }
+    }
+    PNode n = node(Kind.GLOBAL, g);
+    n.mayWrap = g.toString().contains("NumpyArrayWrapper"); // the class, or something reached through it
+    return n;
   }
 
   private PNode extension(long code) {
@@ -463,11 +571,22 @@ public final class PickleParser {
     String name = fn.kind == Kind.GLOBAL ? fn.value.toString() : null;
     obj.value = fn.kind == Kind.GLOBAL ? fn.value : null; // the callable, so the tree can flag risky calls
     obj.cls = name != null ? name : "(" + fn.label() + ")";
-    if (name != null && name.matches("copy_?reg\\.(_reconstructor|__newobj__)") && args.childCount() > 0
+    if (name != null && RECONSTRUCT.matcher(name).matches() && args.childCount() > 0
         && args.children.get(0).value().kind == Kind.GLOBAL) {
       obj.cls = args.children.get(0).value().value.toString();
     }
-    if (name == null) add(obj, "callable", fn);
+    // What a call makes from a NumpyArrayWrapper, the class or an instance, may be one (copy.copy, object.__new__). So may an
+    // instance whose class is not a named global: joblib.load then reads an array after its BUILD.
+    PNode first = args.kind == Kind.TUPLE && args.childCount() > 0 ? args.children.get(0).value() : null;
+    boolean unknownClass = name == null ? computed(fn)
+        : MAKES_INSTANCE.contains(name.substring(name.lastIndexOf('.') + 1)) && (first == null || first.kind != Kind.GLOBAL);
+    obj.mayWrap = fn.mayWrap || unknownClass;
+    if (name == null) {
+      // Literals cannot be called, and a NumpyArrayWrapper is neither callable nor an argument tuple: pickle.load meets both
+      // when it reads joblib array bytes as opcodes, and then fails without calling anything.
+      if (computed(fn) && !wrapperInstance(fn) && !wrapperInstance(args)) r.computedCalls++;
+      add(obj, "callable", fn);
+    }
     if (args.size > 0 || args.kind != Kind.TUPLE) add(obj, "args", args);
     try {
       Known.afterCall(obj, name, args);
@@ -477,34 +596,53 @@ public final class PickleParser {
     return obj;
   }
 
+  /** An instance of NumpyArrayWrapper itself (it has no __call__ and is no tuple): a slot state could set its __class__. */
+  private static boolean wrapperInstance(PNode n) {
+    return Known.isJoblibWrapper(n) && !n.slotState;
+  }
+
   private void build() throws IOException {
     PNode state = pop();
     PNode obj = top();
+    if (state.kind != Kind.DICT) obj.slotState = true;
     add(obj, "state", state);
     try {
       Known.afterBuild(obj, state);
     } catch (RuntimeException e) {
       obj.note = "could not be interpreted: " + e.getMessage();
     }
-    if (Known.isJoblibWrapper(obj)) joblibArray(obj, state);
+    // Only joblib.load's own unpickler reads array bytes here. Plain pickle.load (an object array's items, np.load) reads
+    // what follows as opcodes, and so must we: otherwise a crafted file hides calls in "array data".
+    if (depth == 0 && lim.joblibArrays) {
+      if (Known.isJoblibWrapper(obj)) joblibArray(obj, state);
+      else if (obj.mayWrap) throw new ViewerLimit(UNFOLLOWED); // made from a wrapper, so joblib.load may read an array here
+    }
   }
 
   /** joblib writes each array's raw bytes right after the BUILD of its NumpyArrayWrapper, inside the pickle stream. */
   private void joblibArray(PNode wrapper, PNode state) throws IOException {
-    DType dt = Known.dtypeOf(state.child("'dtype'"));
-    long[] shape = Known.ints(state.child("'shape'"));
-    if (dt == null || shape == null) {
-      throw new BadPickle("a joblib array has a dtype or shape this viewer cannot read, so the array bytes after it cannot be skipped");
+    r.joblibArrays++;
+    // joblib.load reads the array from the file itself, which is past the frame BUILD is in, using the wrapper's attributes.
+    // Followed only when this BUILD sets them all, from a dict whose keys are plain strings (a later key replaces an earlier
+    // one); a wrapper made by calling its class with arguments may have more from __init__.
+    boolean followed = in.pos >= frameEnd && state.kind == Kind.DICT && state.size == state.childCount()
+        && !(wrapper.child("args") != null && wrapper.cls.equals(String.valueOf(wrapper.value)));
+    Map<String, PNode> attrs = new HashMap<>();
+    for (Entry e : state.children()) {
+      followed &= e.key().startsWith("'");
+      attrs.put(e.key(), e.value());
     }
-    if (dt.kind == 'O') {
-      // Object arrays are written as a separate pickle at this point.
-      if (depth >= 8) throw new BadPickle("joblib object arrays nested too deeply");
+    DType dt = Known.dtypeOf(attrs.get("'dtype'"));
+    long[] shape = Known.ints(attrs.get("'shape'"));
+    PNode align = attrs.get("'numpy_array_alignment_bytes'");
+    if (!followed || dt == null || shape == null || align != null && computed(align)) throw new ViewerLimit(UNFOLLOWED);
+    if (dt.hasObject()) {
+      // Arrays that hold objects are written as a separate pickle at this point.
       PNode inner = new PickleParser(in, lim, r, depth + 1).run();
       stack.set(stack.size() - 1, inner);
       return;
     }
-    PNode align = state.child("'numpy_array_alignment_bytes'");
-    if (align != null && align.kind == Kind.INT) in.counted(in.u1(), 0);
+    if (align != null && align.kind != Kind.NONE) in.counted(in.u1(), 0); // padding, unless the attribute is None
     long total;
     try {
       long count = 1;
@@ -513,8 +651,9 @@ public final class PickleParser {
     } catch (ArithmeticException e) {
       throw new BadPickle("a joblib array is too large to be real");
     }
-    PNode order = state.child("'order'");
+    PNode order = attrs.get("'order'");
     Known.makeArray(wrapper, dt, shape, order != null && "F".equals(order.str()), bytes(total, Kind.BYTES));
+    wrapper.mayWrap = false; // joblib.load now holds the array; reused() covers the wrapper left in the memo
   }
 
   private PNode str(long n, Charset cs) throws IOException {
@@ -523,14 +662,22 @@ public final class PickleParser {
   }
 
   private PNode strNode(String s, long size, boolean cut) {
-    if (s.length() > lim.keepChars) {
-      s = s.substring(0, lim.keepChars);
-      cut = true;
-    }
-    PNode n = node(Kind.STR, s);
+    String kept = keep(s);
+    PNode n = node(Kind.STR, kept);
     n.size = size;
-    n.cut = cut;
+    n.cut = cut || kept.length() < s.length();
     return n;
+  }
+
+  /**
+   * The part of {@code s} that is kept: at most keepChars, and once the pickle's kept text passes keepCharsTotal only a short
+   * prefix, still long enough for module and class names.
+   */
+  private String keep(String s) {
+    int max = r.keptChars < lim.keepCharsTotal ? lim.keepChars : SHORT_TEXT;
+    if (s.length() > max) s = s.substring(0, max);
+    r.keptChars += s.length();
+    return s;
   }
 
   private PNode bytes(long n, Kind kind) throws IOException {
@@ -570,7 +717,7 @@ public final class PickleParser {
     return node;
   }
 
-  private PNode integer(String s) throws BadPickle {
+  private PNode integer(String s) throws IOException {
     try {
       String t = s.replace("_", "");
       boolean neg = t.startsWith("-");
@@ -580,7 +727,7 @@ public final class PickleParser {
         radix = switch (Character.toLowerCase(t.charAt(1))) { case 'x' -> 16; case 'o' -> 8; default -> 2; };
         t = t.substring(2);
       }
-      if (t.length() > 5000) throw new BadPickle("integer too long");
+      if (t.length() > 5000) throw new ViewerLimit("An integer in the pickle has more than 5,000 digits");
       BigInteger v = new BigInteger(t, radix);
       return node(Kind.INT, normal(neg ? v.negate() : v));
     } catch (NumberFormatException e) {
@@ -604,13 +751,20 @@ public final class PickleParser {
 
   private byte[] strictLine() throws IOException {
     byte[] b = in.line(MAX_LINE);
-    if (in.cut) throw new BadPickle("text argument longer than " + MAX_LINE + " bytes");
+    if (in.cut) throw new ViewerLimit(String.format("A text argument in the pickle is longer than %,d bytes", MAX_LINE));
     return b;
   }
 
   private static String ascii(byte[] b) { return new String(b, StandardCharsets.ISO_8859_1); }
 
-  private static String utf8(byte[] b) { return new String(b, StandardCharsets.UTF_8); }
+  /** Strict, as pickle.load decodes GLOBAL and INST names: bytes that are no name end it there, not in a name of U+FFFDs. */
+  private static String utf8(byte[] b) throws BadPickle {
+    try {
+      return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(b)).toString();
+    } catch (CharacterCodingException e) {
+      throw new BadPickle("a module or class name is not valid UTF-8");
+    }
+  }
 
   /** Python's codecs.escape_decode, used by protocol 0 STRING. */
   static byte[] escapeDecode(byte[] s) {

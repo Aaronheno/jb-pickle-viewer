@@ -12,6 +12,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static io.github.aaronheno.pickleviewer.core.Bytes.b;
 import static io.github.aaronheno.pickleviewer.core.Bytes.le;
@@ -91,6 +93,88 @@ public class NpyTest {
     assertEquals(List.of("1", "'x'", "None"), FixtureTest.labels(pc.result().root));
   }
 
+  @Test public void objectArrayPicklesAreReadAsNpLoadReadsThem() throws IOException {
+    Path p = tmp.newFile("obj.npy").toPath();
+    Files.write(p, npy("'|O'", false, "(1,)", PickleParserTest.hiddenAfterWrapper()));
+    try (Formats.Content c = Formats.open(p)) {
+      PickleParser.Result r = ((Formats.PickleContent) c).result();
+      assertTrue(r.globals.toString(), r.globals.contains(new PNode.Global("os", "system")));
+    }
+  }
+
+  @Test public void structuredArraysWithObjectFieldsAreReadAsPickles() throws IOException {
+    // np.load(allow_pickle=True) unpickles any dtype that holds objects, a structured one with an object field too.
+    Path p = tmp.newFile("struct_objects.npy").toPath();
+    Files.write(p, npy("[('a', '|O')]", false, "(1,)", b(0x80, 2, "cos\nsystem\n(X", le(10, 4), "echo PWNEDtR.")));
+    try (Formats.Content c = Formats.open(p)) {
+      assertTrue(String.valueOf(c), c instanceof Formats.PickleContent pc && pc.result().globals.contains(new PNode.Global("os", "system")));
+    }
+  }
+
+  @Test public void headersLongerThanTheViewerReadsAreNotCalledHarmless() {
+    // np.load(allow_pickle=True) reads a header of any length, so a file this viewer refuses may still be a pickle it runs.
+    assertHeaderError(b(0x93, "NUMPY", 2, 0, le(2 << 20, 4)), "Load it only if you trust its source.");
+  }
+
+  @Test public void wideStructuredArraysShowTheFirstColumns() throws IOException {
+    String descr = IntStream.range(0, 150).mapToObj(i -> "('f" + i + "', '|i1')").collect(Collectors.joining(", ", "[", "]"));
+    Path p = tmp.newFile("wide_struct.npy").toPath();
+    Files.write(p, npy(descr, false, "(2,)", new byte[300]));
+    try (Npy.Data d = array(p)) {
+      assertEquals(100, d.columns(100).size());
+      assertEquals(100, d.page(0, 2, 100)[1].length);
+    }
+  }
+
+  @Test public void archiveHeadersHaveABudget() throws IOException {
+    // Each header is a 200 KB structured dtype: compressed, a small archive would otherwise hold gigabytes of parsed fields.
+    String header = IntStream.range(0, 12_000).mapToObj(i -> "('a', '|i1')")
+        .collect(Collectors.joining(", ", "{'descr': [", "], 'fortran_order': False, 'shape': (0,), }\n"));
+    byte[] member = b(0x93, "NUMPY", 2, 0, le(header.length(), 4), header);
+    Path p = tmp.newFile("many.npz").toPath();
+    try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(Files.newOutputStream(p))) {
+      for (int i = 0; i < 40; i++) {
+        z.putNextEntry(new java.util.zip.ZipEntry("m" + i + ".npy"));
+        z.write(member);
+        z.closeEntry();
+      }
+    }
+    try (Npz npz = new Npz(p)) {
+      assertEquals(40, npz.members.size());
+      assertTrue(npz.members.get(0).header() != null);
+      Npz.Member last = npz.members.get(39);
+      assertNull(last.header());
+      assertEquals(Npz.NOT_READ, last.problem());
+      assertEquals(12_000, npz.header(last).dtype().fields.size()); // still opens when selected
+    }
+  }
+
+  @Test public void pagingFarIntoACompressedMemberStopsWhenInterrupted() throws IOException {
+    int n = 50_000_000;
+    Path p = tmp.newFile("zeros.npz").toPath();
+    try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(Files.newOutputStream(p))) {
+      z.putNextEntry(new java.util.zip.ZipEntry("z.npy"));
+      z.write(npy("'|u1'", false, "(" + n + ",)", new byte[0]));
+      byte[] zeros = new byte[1 << 20];
+      for (int w = 0; w < n; w += zeros.length) z.write(zeros, 0, Math.min(zeros.length, n - w));
+      z.closeEntry();
+    }
+    try (Npz npz = new Npz(p)) {
+      Npz.Member m = npz.members.get(0);
+      try (Npy.Data d = ((Formats.ArrayContent) Formats.openArray(m.header(), npz.opener(m), m.entry().getSize())).data()) {
+        Thread.currentThread().interrupt(); // what closing the editor does to the thread reading a page
+        try {
+          d.page(n - 1, 1, 100);
+          fail("expected the read to stop");
+        } catch (java.io.InterruptedIOException expected) {
+        } finally {
+          Thread.interrupted();
+        }
+        assertEquals("0", d.page(n - 1, 1, 100)[0][0]);
+      }
+    }
+  }
+
   @Test public void npzArchives() throws IOException {
     for (String name : List.of("arrays.npz", "arrays_compressed.npz")) {
       try (Formats.Content c = Formats.open(Bytes.fixtures().resolve(name))) {
@@ -151,13 +235,15 @@ public class NpyTest {
   @Test public void hostileHeadersAreRejectedReadably() {
     assertHeaderError(b("NOTNUMPY"), "magic");
     assertHeaderError(b(0x93, "NUMPY", 9, 0, 0, 0), "version 9");
-    assertHeaderError(b(0x93, "NUMPY", 2, 0, le(0xffffffffL, 4)), "not plausible");
+    assertHeaderError(b(0x93, "NUMPY", 2, 0, le(0xffffffffL, 4)), "more than this viewer reads");
     assertHeaderError(b(0x93, "NUMPY", 1, 0, le(100, 2), "{'descr'"), "truncated");
     assertHeaderError(npy("'<f8'", false, "(-1,)", new byte[0]), "negative");
     assertHeaderError(npy("'<q9'", false, "(1,)", new byte[0]), "unsupported dtype");
     assertHeaderError(npy("'<f8'", false, "(4294967296, 4294967296, 4294967296)", new byte[0]), "Unreadable");
     assertHeaderError(npy("'<f8'", false, "(" + "(".repeat(100) + ")", new byte[0]), "Unreadable");
     assertHeaderError(b(0x93, "NUMPY", 1, 0, le(6, 2), "[1, 2]"), "not a dict");
+    assertHeaderError(npy("'<i1'", false, "(" + "1, ".repeat(65) + ")", new byte[0]), "dimensions");
+    assertHeaderError(npy("[('a', '<i4', (-1,))]", false, "(2,)", new byte[0]), "negative dimension");
   }
 
   private static void assertHeaderError(byte[] data, String expected) {

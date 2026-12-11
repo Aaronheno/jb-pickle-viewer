@@ -2,13 +2,21 @@ package io.github.aaronheno.pickleviewer.core;
 
 import io.github.aaronheno.pickleviewer.core.PNode.Global;
 import io.github.aaronheno.pickleviewer.core.PNode.Kind;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.math.BigInteger;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Random;
+import java.util.zip.DeflaterOutputStream;
+import java.util.zip.GZIPOutputStream;
 
 import static io.github.aaronheno.pickleviewer.core.Bytes.b;
 import static io.github.aaronheno.pickleviewer.core.Bytes.le;
@@ -22,6 +30,8 @@ import static org.junit.Assert.assertTrue;
 
 /** Hand-crafted opcode streams, following the pickle protocol (pickletools documents every opcode). */
 public class PickleParserTest {
+  @Rule public TemporaryFolder tmp = new TemporaryFolder();
+
   private static PNode ok(byte[] data) {
     PickleParser.Result r = parse(data);
     assertNull(r.error, r.error);
@@ -141,6 +151,137 @@ public class PickleParserTest {
       int dot = fine.lastIndexOf('.');
       assertNull(fine, Safety.reason(new Global(fine.substring(0, dot), fine.substring(dot + 1))));
     }
+  }
+
+  /** A joblib NumpyArrayWrapper of {@code count} items of {@code dtype}, built and given its state (NEWOBJ, BUILD). */
+  public static byte[] wrapper(String dtype, int count) {
+    return b("cjoblib.numpy_pickle\nNumpyArrayWrapper\n)", 0x81, "}(U", 5, "dtypecnumpy\ndtype\nU", dtype.length(), dtype,
+        0x89, 0x88, 0x87, 'R', 'U', 5, "shape", count < 256 ? b('K', count) : b('J', le(count, 4)), 0x85, 'U', 5, "orderU", 1, "Cub");
+  }
+
+  /** A plain pickle in which the bytes after a wrapper call os.system: pickle.load runs them, they are not array data. */
+  public static byte[] hiddenAfterWrapper() {
+    byte[] hidden = b("cos\nsystem\n(S'echo hidden'\ntR0");
+    return b(0x80, 2, wrapper("u1", hidden.length), hidden, '.');
+  }
+
+  @Test public void joblibArrayBytesFollowOnlyTopLevelWrappers() {
+    // joblib.load reads an object array's items with plain pickle.load, which reads no array bytes after a wrapper.
+    PickleParser.Result r = parse(b(0x80, 2, wrapper("O8", 1), hiddenAfterWrapper(), '.'));
+    assertNull(r.error, r.error);
+    assertTrue(r.globals.toString(), r.globals.contains(new Global("os", "system")));
+    PickleParser.Limits plain = new PickleParser.Limits();
+    plain.joblibArrays = false;
+    byte[] data = hiddenAfterWrapper();
+    r = PickleParser.parse(new ByteArrayInputStream(data), data.length, plain);
+    assertNull(r.error, r.error);
+    assertTrue(r.globals.toString(), r.globals.contains(new Global("os", "system")));
+  }
+
+  @Test public void joblibFilesAreAlsoReadTheWayPickleLoadReadsThem() throws IOException {
+    // Nothing in the file says whether joblib.load or pickle.load will read it, nor whether gzip.open unwraps it first.
+    Global system = new Global("os", "system");
+    Path plain = tmp.newFile("hidden.pkl").toPath(), gzip = tmp.newFile("hidden.pkl.gz").toPath();
+    Files.write(plain, hiddenAfterWrapper());
+    try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(gzip))) {
+      out.write(hiddenAfterWrapper());
+    }
+    for (Path p : List.of(plain, gzip)) {
+      Formats.PickleContent pc = (Formats.PickleContent) Formats.open(p);
+      assertFalse(pc.result().globals.contains(system));
+      assertNotNull(p.toString(), pc.plain());
+      assertTrue(pc.plain().globals.toString(), pc.plain().globals.contains(system));
+    }
+  }
+
+  /** {@code head}, then {@code unit} {@code times} times, then {@code tail}, made while it is read: huge inputs cost no memory. */
+  static InputStream repeated(byte[] head, byte[] unit, long times, byte[] tail) {
+    long body = unit.length * times, total = head.length + body + tail.length;
+    return new InputStream() {
+      long pos;
+
+      @Override public int read() {
+        if (pos >= total) return -1;
+        long p = pos++ - head.length;
+        return (p < 0 ? head[(int) (p + head.length)] : p < body ? unit[(int) (p % unit.length)] : tail[(int) (p - body)]) & 0xff;
+      }
+    };
+  }
+
+  private static void assertStopped(PickleParser.Result r, String why) {
+    assertNotNull("expected reading to stop: " + why, r.error);
+    assertTrue(r.error, r.error.contains(why));
+  }
+
+  @Test public void stackAndMemoHaveLimits() {
+    // Each of these is a few bytes repeated; before the limits each grew until the heap ran out.
+    assertStopped(PickleParser.parse(repeated(b(0x80, 2), b('N'), 1_000_001, b('.')), -1), "stacks more than 1,000,000 values");
+    assertStopped(PickleParser.parse(repeated(b(0x80, 2), b('('), 1_000_001, b('.')), -1), "stacks more than 1,000,000 values");
+    assertStopped(PickleParser.parse(repeated(b(0x80, 4, 'N'), b(0x94), 1_000_001, b('.')), -1), "keeps more than 1,000,000 values");
+    // Storing again under a key already used adds nothing.
+    PickleParser.Result r = PickleParser.parse(repeated(b(0x80, 2, 'N'), b('q', 0), 2_000_000, b('.')), -1);
+    assertNull(r.error, r.error);
+    // The values read before the stop are listed, but no more than any other container lists.
+    r = PickleParser.parse(repeated(b(0x80, 2), b('N'), 1_000_001, b('.')), -1);
+    assertEquals(10_000, r.root.childCount());
+  }
+
+  @Test public void aSmallZlibFileOfNonesStopsAtTheStackLimit() throws IOException {
+    // The reviewer's 58 KB .joblib: zlib of 60 million None opcodes, which used to exhaust a 2 GB heap.
+    Path p = tmp.newFile("nones.joblib").toPath();
+    try (OutputStream out = new DeflaterOutputStream(Files.newOutputStream(p))) {
+      repeated(b(0x80, 2), b('N'), 60_000_000, b('.')).transferTo(out);
+    }
+    assertTrue(Files.size(p) < 100_000);
+    assertStopped(((Formats.PickleContent) Formats.open(p)).result(), "stacks more than 1,000,000 values");
+  }
+
+  @Test public void keptTextHasABudget() {
+    // 40,000 memoized strings of 1,000 characters pass the 32M-character budget: later ones keep a short prefix,
+    // and module and class names after it still resolve.
+    String module = "sklearn.ensemble._hist_gradient_boosting.gradient_boosting", name = "HistGradientBoostingClassifier";
+    byte[] unit = b('X', le(1000, 4), "a".repeat(1000), 0x94, '0');
+    byte[] tail = b('(', 'j', le(0, 4), 'j', le(39_999, 4), 0x8c, module.length(), module, 0x8c, name.length(), name, 0x93, 't', '.');
+    PickleParser.Result r = PickleParser.parse(repeated(b(0x80, 4), unit, 40_000, tail), -1);
+    assertNull(r.error, r.error);
+    List<PNode> items = r.root.items();
+    assertEquals(1000, items.get(0).str().length());
+    PNode late = items.get(1);
+    assertTrue(late.str().length() <= 100);
+    assertTrue(late.cut);
+    assertEquals(1000, late.size);
+    assertTrue(r.globals.toString(), r.globals.contains(new Global(module, name)));
+  }
+
+  @Test public void sharedValuesAndLongCellsStayWithinBudget() {
+    // The reviewer's 533-byte zlib file built 60,000 arrays from one 10,000-item list: a copy for each ran out of memory.
+    PickleParser.Result r = parse(b(0x80, 2, "cnumpy.core.multiarray\n_frombuffer\n", 'q', 0, ']', 'q', 1, '(', 'K', 0, 'K', 0, 'e',
+        '0', '0', '(', 'h', 0, '(', 'h', 1, "NNNtR", 'h', 0, '(', 'h', 1, "NNNtR", 'l', '.'));
+    assertNull(r.error, r.error);
+    List<PNode> arrays = r.root.items();
+    assertEquals(Kind.ARRAY, arrays.get(0).kind);
+    assertSame(arrays.get(0).children, arrays.get(1).children);
+
+    // One None appended 10,000 times is one node but 10,000 entries: the reviewer's 240 KB file made 200 million of them.
+    java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+    out.writeBytes(b(0x80, 2, ']', '('));
+    byte[] dups = new byte[9_999];
+    java.util.Arrays.fill(dups, (byte) '2');
+    for (int i = 0; i < 20; i++) out.writeBytes(b(']', '(', 'N', dups, 'e'));
+    out.writeBytes(b('e', '.'));
+    PickleParser.Limits lim = new PickleParser.Limits();
+    lim.maxNodes = 1_000;
+    PickleParser.Result entries = PickleParser.parse(new ByteArrayInputStream(out.toByteArray()), out.size(), lim);
+    assertNull(entries.error, entries.error);
+    assertTrue(entries.scanOnly);
+
+    // Byte-string cells keep a short start, as str cells do: thousands of arrays of 64 KB items would fill the heap.
+    PNode data = new PNode(Kind.BYTES, "a".repeat(5_000).getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+    data.size = 5_000;
+    PNode array = new PNode(Kind.OBJECT);
+    Known.makeArray(array, DType.parse("|S5000"), new long[]{1}, false, data);
+    String cell = (String) array.children.get(0).value().value;
+    assertTrue(cell, cell.length() < 100);
   }
 
   @Test public void extensionCodesAreCounted() {
@@ -271,15 +412,22 @@ public class PickleParserTest {
     assertEquals(Formats.Kind.UNKNOWN, sniff(""));
     assertEquals(Formats.Kind.PICKLE, sniff("N."));
     assertEquals(Formats.Kind.PICKLE, sniff("(dp0\nS'a'\np1\nI1\ns."));
-    assertEquals(Formats.Kind.PICKLE, Formats.sniff(b(0x80, 4, 0x95), 3, 0x95));
-    assertEquals(Formats.Kind.ZLIB, Formats.sniff(b(0x78, 0x9c, 1), 3, 1));
-    assertEquals(Formats.Kind.GZIP, Formats.sniff(b(0x1f, 0x8b, 8, 0), 4, 0));
+    assertEquals(Formats.Kind.PICKLE, Formats.sniff(b(0x80, 4, 0x95), 3));
+    assertEquals(Formats.Kind.ZLIB, Formats.sniff(b(0x78, 0x9c, 1), 3));
+    assertEquals(Formats.Kind.GZIP, Formats.sniff(b(0x1f, 0x8b, 8, 0), 4));
     assertTrue(Formats.isPickle(Formats.Kind.ZLIB));
     assertFalse(Formats.isPickle(Formats.Kind.NPY));
   }
 
+  @Test public void headerlessPicklesWithBytesAfterStopArePickles() {
+    // pickle.load stops at STOP and ignores the rest, so a newline after it must not make the file "not a pickle".
+    assertEquals(Formats.Kind.PICKLE, sniff("cos\nsystem\n(S'echo PWNED'\ntR.\n"));
+    byte[] big = b("(lp0\n", "I1\na".repeat(2_000), ".\n");
+    assertEquals(Formats.Kind.PICKLE, Formats.sniff(java.util.Arrays.copyOf(big, Formats.HEAD), big.length));
+  }
+
   private static Formats.Kind sniff(String text) {
     byte[] data = b(text);
-    return Formats.sniff(data, data.length, data.length == 0 ? -1 : data[data.length - 1] & 0xff);
+    return Formats.sniff(data, data.length);
   }
 }

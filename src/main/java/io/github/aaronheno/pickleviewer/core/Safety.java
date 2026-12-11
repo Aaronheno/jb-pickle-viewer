@@ -1,6 +1,7 @@
 package io.github.aaronheno.pickleviewer.core;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Names that can run code, touch the system or load more data when a pickle is loaded with {@code pickle.load}.
@@ -35,7 +36,8 @@ public final class Safety {
       Map.entry("importlib", IMPORT), Map.entry("imp", IMPORT), Map.entry("zipimport", IMPORT), Map.entry("pkgutil", IMPORT),
       Map.entry("ctypes", NATIVE), Map.entry("_ctypes", NATIVE), Map.entry("cffi", NATIVE),
       Map.entry("pickle", NESTED), Map.entry("_pickle", NESTED), Map.entry("cPickle", NESTED), Map.entry("marshal", NESTED),
-      Map.entry("shelve", NESTED), Map.entry("dill", CODE), Map.entry("cloudpickle", CODE));
+      Map.entry("shelve", NESTED), Map.entry("dill", CODE), Map.entry("cloudpickle", CODE),
+      Map.entry("numpy.testing", CODE), Map.entry("logging.config", IMPORT));
 
   /** Single names inside otherwise harmless modules. */
   private static final Map<String, String> NAMES = Map.ofEntries(
@@ -50,20 +52,41 @@ public final class Safety {
       Map.entry("_operator.attrgetter", ATTR), Map.entry("types.FunctionType", CODE), Map.entry("types.CodeType", CODE),
       Map.entry("types.LambdaType", CODE), Map.entry("types.MethodType", ATTR), Map.entry("io.open", FILES),
       Map.entry("_io.open", FILES), Map.entry("io.FileIO", FILES), Map.entry("_io.FileIO", FILES), Map.entry("codecs.open", FILES),
-      Map.entry("numpy.load", NESTED), Map.entry("numpy.fromfile", FILES), Map.entry("numpy.testing._private.utils.runstring", CODE),
+      Map.entry("numpy.load", NESTED), Map.entry("numpy.fromfile", FILES), Map.entry("inspect.getattr_static", ATTR),
       Map.entry("joblib.load", NESTED), Map.entry("pandas.read_pickle", NESTED), Map.entry("pandas.io.pickle.read_pickle", NESTED),
-      Map.entry("torch.load", NESTED));
+      Map.entry("torch.load", NESTED), Map.entry("joblib.numpy_pickle_compat.NDArrayWrapper", NESTED),
+      Map.entry("copyreg.add_extension", IMPORT), Map.entry("copy_reg.add_extension", IMPORT),
+      Map.entry("numpy.lib._npyio_impl.load", NESTED), Map.entry("numpy.lib.npyio.load", NESTED),
+      Map.entry("numpy.ctypeslib.load_library", NATIVE));
 
-  /** Why loading a pickle that references {@code g} is risky, or null when the name is not known to be risky. */
+  /** Attributes that reach other objects by name, whatever they belong to. */
+  private static final Set<String> REACH = Set.of("__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__");
+
+  /**
+   * Why loading a pickle that references {@code g} is risky, or null when the name is not known to be risky. This is a list
+   * of known names and a few rules, not a proof: null does not mean the name is safe.
+   */
   public static String reason(PNode.Global g) {
-    String module = g.module();
-    String q = QUALIFIED.get(g.toString());
+    String full = g.toString(), q = QUALIFIED.get(full);
     if (q != null) return q;
-    if (module.equals("builtins") || module.equals("__builtin__") || module.equals("__builtins__")) return NAMES.get(g.name());
-    for (String m = module; ; m = m.substring(0, m.lastIndexOf('.'))) {
-      String r = MODULES.get(m);
-      if (r != null) return r;
-      if (m.indexOf('.') < 0) return null;
+    String module = g.module();
+    if (module.equals("builtins") || module.equals("__builtin__") || module.equals("__builtins__")) q = NAMES.get(g.name());
+    // Whole modules, also when a dotted name walks into one: numpy + "testing.runstring". Their keys have one or two parts.
+    int one = full.indexOf('.'), two = one < 0 ? -1 : full.indexOf('.', one + 1);
+    if (q == null && one >= 0) q = MODULES.get(two < 0 ? full : full.substring(0, two));
+    if (q == null) q = MODULES.get(one < 0 ? full : full.substring(0, one));
+    if (q != null) return q;
+    // pickle.load looks a dotted name up one attribute at a time, and any step can be a risky module or builtin under
+    // another name: posixpath + "os.system", random + "_os.system", builtins + "abs.__self__.eval".
+    boolean dotted = g.name().indexOf('.') >= 0;
+    for (String part : g.name().split("\\.")) {
+      if (REACH.contains(part)) return ATTR;
+      if (!dotted) break;
+      int i = 0;
+      while (i < part.length() && part.charAt(i) == '_') i++;
+      q = NAMES.getOrDefault(part, MODULES.get(part.substring(i)));
+      if (q != null) return q;
     }
+    return null;
   }
 }

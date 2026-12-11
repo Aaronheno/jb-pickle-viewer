@@ -14,6 +14,7 @@ import java.util.function.Predicate;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -134,6 +135,18 @@ public class FixtureTest {
       assertTrue(r.globals.contains(new Global("sklearn.pipeline", "Pipeline")));
       assertTrue(r.globals.stream().allMatch(g -> Safety.reason(g) == null));
     }
+  }
+
+  @Test public void realJoblibFilesReadAsPickleLoadReadsThemReachNothingNew() throws IOException {
+    // pickle.load stops at the byte after the first array's wrapper: joblib's padding length, which is no opcode.
+    for (String name : List.of("model.joblib", "model_zlib.joblib", "model_gzip.joblib", "bundle.joblib")) {
+      Formats.PickleContent pc = pickle(name);
+      assertNotNull(name, pc.plain());
+      assertTrue(name, pc.result().globals.containsAll(pc.plain().globals));
+      assertTrue(name + ": " + pc.plain().error, pc.plain().error.contains("unknown opcode"));
+      assertFalse(name, pc.plain().viewerLimit);
+    }
+    for (String name : List.of("model.pkl", "numpy_p4.pkl", "data_p2.pkl")) assertNull(name, pickle(name).plain());
   }
 
   @Test public void joblibFortranAndObjectArrays() throws IOException {

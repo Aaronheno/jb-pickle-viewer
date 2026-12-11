@@ -31,6 +31,10 @@ public final class PNode {
   public boolean cut;
   /** Created after the parser's node budget ran out; see PickleParser. */
   boolean scan;
+  /** May be a joblib NumpyArrayWrapper to joblib.load: the class, an instance not yet read, or a value made from one. */
+  boolean mayWrap;
+  /** A BUILD gave it a state other than a dict, which can set any attribute, __class__ too. */
+  boolean slotState;
 
   public PNode(Kind kind) { this.kind = kind; }
 

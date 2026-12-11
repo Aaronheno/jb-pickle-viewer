@@ -14,7 +14,10 @@ import java.util.Map;
 public final class Npy {
   private Npy() {}
 
-  private static final int MAX_HEADER = 16 << 20;
+  // NumPy's own np.load refuses headers over 10,000 bytes unless told to trust the file; a parsed header takes ~14x its size.
+  private static final int MAX_HEADER = 1 << 20;
+  /** NumPy's NPY_MAXDIMS. */
+  private static final int MAX_DIMS = 64;
   /** A page never reads more than this many bytes at once. */
   public static final int MAX_PAGE_BYTES = 16 << 20;
 
@@ -57,7 +60,11 @@ public final class Npy {
     if (lb.length < lenBytes) throw new EOFException("The .npy header is truncated.");
     long len = 0;
     for (int i = 0; i < lenBytes; i++) len |= (long) (lb[i] & 0xff) << (8 * i);
-    if (len > MAX_HEADER) throw new IOException(String.format("The .npy header claims %,d bytes, which is not plausible.", len));
+    if (len > MAX_HEADER) {
+      // np.load(allow_pickle=True) reads a header of any length, and the data after it may be a pickle.
+      throw new IOException(String.format("The .npy header is %,d bytes long, more than this viewer reads, so the file was not checked. "
+          + "Load it only if you trust its source.", len));
+    }
     byte[] hb = in.readNBytes((int) len);
     if (hb.length < len) throw new EOFException("The .npy header is truncated.");
     String text = new String(hb, major == 3 ? StandardCharsets.UTF_8 : StandardCharsets.ISO_8859_1).trim();
@@ -66,6 +73,7 @@ public final class Npy {
       if (!map.containsKey("descr") || !map.containsKey("shape")) throw new IllegalArgumentException("descr or shape missing");
       DType dt = DType.fromDescr(map.get("descr"));
       if (!(map.get("shape") instanceof List<?> dims)) throw new IllegalArgumentException("shape is not a tuple");
+      if (dims.size() > MAX_DIMS) throw new IllegalArgumentException("more than " + MAX_DIMS + " dimensions");
       long[] shape = new long[dims.size()];
       for (int i = 0; i < shape.length; i++) {
         shape[i] = DType.toLong(dims.get(i));
@@ -104,7 +112,13 @@ public final class Npy {
         pos = 0;
       }
       try {
-        cur.skipNBytes(at - pos);
+        // In 1 MB steps: closing the editor interrupts this thread, and close() waits for it on the UI thread.
+        while (pos < at) {
+          if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("cancelled");
+          long step = Math.min(at - pos, 1 << 20);
+          cur.skipNBytes(step);
+          pos += step;
+        }
       } catch (EOFException e) {
         close();
         return new byte[0];
@@ -116,16 +130,17 @@ public final class Npy {
 
     private boolean fieldColumns() { return header.dtype.fields != null && header.shape.length <= 1; }
 
-    private List<DType.Field> fields() {
+    /** The named fields, at most {@code maxCols} of them. */
+    private List<DType.Field> fields(int maxCols) {
       List<DType.Field> out = new ArrayList<>();
-      for (DType.Field f : header.dtype.fields) if (!f.name().isEmpty()) out.add(f);
+      for (DType.Field f : header.dtype.fields) if (!f.name().isEmpty() && out.size() < maxCols) out.add(f);
       return out;
     }
 
     /** Column headers of the table view, at most {@code maxCols}. */
     public List<String> columns(int maxCols) {
       List<String> out = new ArrayList<>();
-      if (fieldColumns()) for (DType.Field f : fields()) out.add(f.name());
+      if (fieldColumns()) for (DType.Field f : fields(maxCols)) out.add(f.name());
       else if (header.shape.length <= 1) out.add("value");
       else for (long c = 0; c < Math.min(header.cols(), maxCols); c++) out.add(String.valueOf(c));
       return out;
@@ -151,7 +166,7 @@ public final class Npy {
       String[][] out = new String[n][];
       if (h.shape.length <= 1) {
         byte[] b = read(h.dataOffset() + first * isz, n * isz);
-        List<DType.Field> fields = fieldColumns() ? fields() : null;
+        List<DType.Field> fields = fieldColumns() ? fields(maxCols) : null;
         for (int r = 0; r < n; r++) {
           boolean have = (r + 1) * isz <= b.length;
           if (fields == null) out[r] = new String[]{have ? dt.format(b, r * isz) : ""};

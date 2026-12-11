@@ -62,6 +62,15 @@ public final class DType {
     return new DType(kind, size, big, unit, fields);
   }
 
+  public DType withSize(int size) {
+    return new DType(kind, size, big, unit, fields);
+  }
+
+  /** NumPy's {@code hasobject}: the items are, or contain, Python objects. */
+  public boolean hasObject() {
+    return kind == 'O' || fields != null && fields.stream().anyMatch(f -> f.type().hasObject());
+  }
+
   public static DType structured(List<Field> fields, int size) {
     return new DType('V', size, false, null, List.copyOf(fields));
   }
@@ -80,7 +89,10 @@ public final class DType {
       int count = 1;
       if (t.size() > 2) {
         Object shape = t.get(2);
-        for (Object d : shape instanceof List<?> dims ? dims : List.of(shape)) count = Math.multiplyExact(count, Math.toIntExact(toLong(d)));
+        for (Object d : shape instanceof List<?> dims ? dims : List.of(shape)) {
+          if (toLong(d) < 0) throw new IllegalArgumentException("negative dimension in field " + name);
+          count = Math.multiplyExact(count, Math.toIntExact(toLong(d)));
+        }
       }
       fields.add(new Field(name, type, offset, count));
       offset = Math.addExact(offset, Math.multiplyExact(type.size, count));

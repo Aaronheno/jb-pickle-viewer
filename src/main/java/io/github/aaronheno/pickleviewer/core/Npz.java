@@ -20,6 +20,10 @@ public final class Npz implements Closeable {
 
   // shortcut: lists at most 10,000 members, page the list if archives with more arrays turn up.
   static final int MAX_MEMBERS = 10_000;
+  // Headers past 4 MB in total are read only when their member is selected: a parsed header takes ~14x its size.
+  static final long HEADER_BUDGET = 4 << 20;
+  /** The {@link Member#problem} of members whose header waits for {@link #header}. */
+  public static final String NOT_READ = "not read yet: the arrays before it already have 4 MB of headers";
 
   private final ZipFile zip;
   public final List<Member> members;
@@ -33,13 +37,20 @@ public final class Npz implements Closeable {
     }
     List<Member> list = new ArrayList<>();
     boolean cut = false;
+    long budget = HEADER_BUDGET;
     for (Enumeration<? extends ZipEntry> en = zip.entries(); en.hasMoreElements(); ) {
       ZipEntry e = en.nextElement();
       if (e.isDirectory()) continue;
-      if (list.size() >= MAX_MEMBERS) { cut = true; break; }
+      if (list.size() >= MAX_MEMBERS || Thread.currentThread().isInterrupted()) { cut = true; break; }
       String name = e.getName().endsWith(".npy") ? e.getName().substring(0, e.getName().length() - 4) : e.getName();
+      if (budget <= 0) {
+        list.add(new Member(name, e, null, NOT_READ));
+        continue;
+      }
       try (InputStream in = zip.getInputStream(e)) {
-        list.add(new Member(name, e, Npy.readHeader(in), null));
+        Npy.Header h = Npy.readHeader(in);
+        budget -= h.dataOffset();
+        list.add(new Member(name, e, h, null));
       } catch (IOException | RuntimeException ex) {
         list.add(new Member(name, e, null, ex.getMessage()));
       }
@@ -49,6 +60,14 @@ public final class Npz implements Closeable {
   }
 
   public Npy.Opener opener(Member m) { return () -> zip.getInputStream(m.entry()); }
+
+  /** The member's header, read now when the listing skipped it. */
+  public Npy.Header header(Member m) throws IOException {
+    if (m.header() != null) return m.header();
+    try (InputStream in = zip.getInputStream(m.entry())) {
+      return Npy.readHeader(in);
+    }
+  }
 
   @Override public void close() throws IOException { zip.close(); }
 }
