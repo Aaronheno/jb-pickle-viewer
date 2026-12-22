@@ -167,6 +167,11 @@ public class ViewerEditorTest extends BasePlatformTestCase {
             shape(5), "ub", hidden(), '.'), "not checked"},
         new Object[]{"object field", Bytes.b(0x80, 2, su("numpy"), 'q', 0, '0', su("ndarray"), 'q', 1, '0', WRAPPER, "}(", state(structObject, shape(3)),
             "ub", 0x80, 4, su("os"), 0x94, '0', su("system"), 0x94, '0', "N0N0N0", 'h', 0, 'h', 1, 0x93, su("echo PWNED"), 0x85, 'R', '.', '.'), "os.system"},
+        // The flags of a dtype's state can make it hold objects: joblib reads this as a pickle with its own memo, where
+        // memo 0 and 1 are os and system. Read as 8 bytes of dtype('S8'), what follows took them from this memo: numpy.ndarray.
+        new Object[]{"objects by the flags", Bytes.b(0x80, 2, su("numpy"), 'q', 0, '0', su("ndarray"), 'q', 1, '0', WRAPPER, "}(",
+            state(Bytes.b(dtype("S8"), '(', 'K', 3, u("|"), "NNN", 'K', 8, 'K', 1, 'K', 1, "tb"), shape(1)), "ub",
+            0x80, 4, su("os"), 0x94, '0', su("system"), 0x94, '0', 'h', 0, 'h', 1, 0x93, su("echo PWNED"), 0x85, 'R', '.', '.'), "does not follow"},
         // joblib.load reads 5 bytes of array data; reading 1 byte, the viewer took PAYLOAD for the data of a SHORT_BINBYTES.
         new Object[]{"item size from the dtype state", Bytes.b(0x80, 2, WRAPPER, "}(", state(dtypeS5, shape(1)), "ub", 'N', 'C', 2 + PAYLOAD.length,
             "NN", PAYLOAD, '.'), "os.system"},
@@ -258,6 +263,8 @@ public class ViewerEditorTest extends BasePlatformTestCase {
     List<Object[]> cases = List.of(
         new Object[]{"numpy.dtype(d)", Bytes.b(0x80, 2, d, "cnumpy\ndtype\nh", 0, 0x85, 'R', ten, "b0", array)},
         new Object[]{"operator.getitem([d], 0)", Bytes.b(0x80, 2, d, "coperator\ngetitem\n(]h", 0, "aK", 0, "tR", ten, "b0", array)},
+        // Any call may return d: a state that a dtype takes counts whatever it is given to.
+        new Object[]{"somelib.identity(d)", Bytes.b(0x80, 2, d, "csomelib\nidentity\nh", 0, 0x85, 'R', ten, "b0", array)},
         new Object[]{"numpy.dtype.__setstate__", Bytes.b(0x80, 4, d, "cnumpy\ndtype.__setstate__\n(cnumpy\ndtype\nh", 0, 0x85, 'R', ten, "tR0", array)});
     for (Object[] c : cases) {
       List<String> texts = openedBanners("dtype.joblib", (byte[]) c[1]);

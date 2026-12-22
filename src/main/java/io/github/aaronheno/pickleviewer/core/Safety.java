@@ -39,7 +39,7 @@ public final class Safety {
       Map.entry("shelve", NESTED), Map.entry("dill", CODE), Map.entry("cloudpickle", CODE), Map.entry("pickle5", NESTED),
       Map.entry("joblib.externals", CODE), Map.entry("ray.cloudpickle", CODE), Map.entry("pyspark.cloudpickle", CODE),
       Map.entry("srsly.cloudpickle", CODE), Map.entry("torch.hub", CODE), Map.entry("torch.package", CODE),
-      Map.entry("numpy.testing", CODE), Map.entry("logging.config", IMPORT));
+      Map.entry("numpy.testing", CODE), Map.entry("logging.config", IMPORT), Map.entry("gc", ATTR));
 
   /** Single names inside otherwise harmless modules. */
   private static final Map<String, String> NAMES = Map.ofEntries(

@@ -143,7 +143,7 @@ public class PickleParserTest {
     for (String risky : List.of("posix.system", "nt.system", "subprocess.Popen", "os.path.join", "__builtin__.getattr",
         "builtins.exec", "socket.socket", "ctypes.CDLL", "importlib.import_module", "pickle.loads", "runpy._run_code",
         "webbrowser.open", "shutil.rmtree", "pty.spawn", "sys.exit", "operator.methodcaller", "types.CodeType", "copy._reconstruct",
-        "operator.setitem", "_operator.setitem")) {
+        "operator.setitem", "_operator.setitem", "gc.get_objects", "gc.get_referents")) {
       int dot = risky.lastIndexOf('.');
       assertNotNull(risky, Safety.reason(new Global(risky.substring(0, dot), risky.substring(dot + 1))));
     }
@@ -199,8 +199,13 @@ public class PickleParserTest {
 
   /** A joblib NumpyArrayWrapper of {@code count} items of {@code dtype}, built and given its state (NEWOBJ, BUILD). */
   public static byte[] wrapper(String dtype, int count) {
-    return b("cjoblib.numpy_pickle\nNumpyArrayWrapper\n)", 0x81, "}(U", 5, "dtypecnumpy\ndtype\nU", dtype.length(), dtype,
-        0x89, 0x88, 0x87, 'R', 'U', 5, "shape", count < 256 ? b('K', count) : b('J', le(count, 4)), 0x85, 'U', 5, "orderU", 1, "Cub");
+    return wrapper(b("cnumpy\ndtype\nU", dtype.length(), dtype, 0x89, 0x88, 0x87, 'R'), count);
+  }
+
+  /** The same, with the opcodes that make its dtype. */
+  static byte[] wrapper(byte[] dtype, int count) {
+    return b("cjoblib.numpy_pickle\nNumpyArrayWrapper\n)", 0x81, "}(U", 5, "dtype", dtype, 'U', 5, "shape",
+        count < 256 ? b('K', count) : b('J', le(count, 4)), 0x85, 'U', 5, "orderU", 1, "Cub");
   }
 
   /** A plain pickle in which the bytes after a wrapper call os.system: pickle.load runs them, they are not array data. */
@@ -308,20 +313,37 @@ public class PickleParserTest {
     assertStopped(parse(b(0x80, 2, bitGenerator("mymod\n__pyx_unpickle_x"), '.')), "does not follow");
   }
 
-  @Test public void numpyRandomStatesAndMaskedArraysAreStillFollowed() {
-    // Their states are tuples that start with an int, as a dtype's do: the arrays in and after them are still read.
+  @Test public void numpyStatesThatAreNotDtypeStatesAreStillFollowed() {
+    // RandomStates (numpy 2's, and the older 5-tuple), MaskedArrays and arrays have tuple states of 5 to 9 items, as dtypes
+    // do, but not with ints where a dtype's item size and alignment are: the arrays in and after them are still read.
     byte[] randomState = b("cnumpy.random._pickle\n__randomstate_ctor\n(", bitGenerator("numpy.random.bit_generator\n__pyx_unpickle_SeedSequence"),
         "tR}(U", 13, "bit_generatorU", 7, "MT19937U", 5, "state}(U", 3, "key", wrapper("u4", 2), new byte[8], 'U', 3, "posK", 22, "uU", 9,
         "has_gaussK", 0, 'U', 5, "gaussG", new byte[8], "ub");
+    byte[] legacy = b("cnumpy.random\n__RandomState_ctor\n)R(U", 7, "MT19937", wrapper("u4", 2), new byte[8], 'M', le(624, 2), 'K', 0, 'G', new byte[8], "tb");
     byte[] i8 = b("cnumpy\ndtype\nU", 2, "i8", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "<NNNJ", le(-1, 4), 'J', le(-1, 4), 'K', 0, "tb");
     byte[] masked = b("cnumpy.ma.core\n_mareconstruct\n(cnumpy.ma.core\nMaskedArray\ncnumpy\nndarray\nK", 0, 0x85, 'U', 1, "btR(K", 1, 'K', 3,
         0x85, i8, 0x89, 'C', 24, new byte[24], 'C', 3, new byte[3], "Ntb");
-    for (byte[] before : List.of(randomState, masked)) {
+    byte[] array = b("cnumpy._core.multiarray\n_reconstruct\n(cnumpy\nndarray\nK", 0, 0x85, 'C', 1, "btR(K", 1, 'K', 3, 0x85, i8, 0x89, 'C', 24,
+        new byte[24], "tb");
+    for (byte[] before : List.of(randomState, legacy, masked, array)) {
       PickleParser.Result r = parse(b(0x80, 2, before, '0', wrapper("u1", 5), new byte[5], '.'));
       assertNull(r.error, r.error);
-      assertEquals(before == masked ? 1 : 2, r.joblibArrays);
+      assertEquals(before == randomState || before == legacy ? 2 : 1, r.joblibArrays);
       assertEquals(PNode.Kind.ARRAY, r.root.kind);
     }
+  }
+
+  @Test public void dtypeStatesAreReadAsNumpyReadsThem() {
+    // A fixed-size dtype keeps its item size whatever its state says: these 16 bytes are two float64 items, not four
+    // (at 4 bytes an item the last 8 would be read as opcodes, and 0 is none).
+    byte[] f8 = b("cnumpy\ndtype\nU", 2, "f8", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "<NNNK", 4, 'K', 4, 'K', 0, "tb");
+    PickleParser.Result r = parse(b(0x80, 2, wrapper(f8, 2), new byte[16], '.'));
+    assertNull(r.error, r.error);
+    assertEquals(1, r.joblibArrays);
+    // An item size of 0 makes joblib.load fail; the flags item can make the items objects, read as a nested pickle.
+    byte[] empty = b("cnumpy\ndtype\nU", 2, "S8", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "|NNNK", 0, 'K', 1, 'K', 0, "tb");
+    byte[] objects = b("cnumpy\ndtype\nU", 2, "S8", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "|NNNK", 8, 'K', 1, 'K', 1, "tb");
+    for (byte[] dtype : List.of(empty, objects)) assertStopped(parse(b(0x80, 2, wrapper(dtype, 1), new byte[8], '.')), "does not follow");
   }
 
   @Test public void dtypesGivenAStateThroughAnotherReferenceStopTheArraysAfter() {
@@ -337,7 +359,7 @@ public class PickleParserTest {
     for (String made : List.of("numpy\ndtype", "numpy._core.multiarray\ndtype", "numpy\ndtype.__new__", "builtins\ntype.__call__",
         "operator\ngetitem", "_operator\ngetitem", "operator\n__getitem__", "builtins\nmax", "__builtin__\nmin", "builtins\nnext",
         "builtins\niter", "copy\ncopy", "copy\ndeepcopy", "functools\nreduce", "builtins\nsum", "builtins\ndict.get", "builtins\ndict.pop",
-        "builtins\ndict.setdefault", "numpy\nresult_type", "numpy\npromote_types")) {
+        "builtins\ndict.setdefault", "numpy\nresult_type", "numpy\npromote_types", "operator\nitemgetter")) {
       byte[] arg = made.equals("builtins\ntype.__call__") ? b("cnumpy\ndtype\nh", 0) : b('h', 0);
       assertStopped(parse(b(0x80, 4, d, 'c', made, "\n(", arg, "tR", ten, "b0", array)), "does not follow");
     }

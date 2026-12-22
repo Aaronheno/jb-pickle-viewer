@@ -166,7 +166,7 @@ public final class PickleParser {
   private static final Set<String> MAKES_INSTANCE = Set.of("_reconstructor", "__newobj__", "__newobj_ex__", "__new__");
   /** Return an argument, or an item of one, itself: operator.getitem([d], 0) is d. Told by the last part of the name too. */
   private static final Set<String> SAME = Set.of("getitem", "__getitem__", "max", "min", "next", "iter", "copy", "deepcopy", "reduce",
-      "sum", "get", "pop", "setdefault", "result_type", "promote_types");
+      "sum", "get", "pop", "setdefault", "result_type", "promote_types", "itemgetter");
   /** Give their first argument a state, as BUILD does. */
   private static final Set<String> SETS = Set.of("__setstate__", "__init__", "__setitem__", "__setattr__", "setattr", "setitem");
   private static final Pattern DTYPE = Pattern.compile("(^|\\.)dtype(\\.|$)");
@@ -625,6 +625,22 @@ public final class PickleParser {
     return n.kind == Kind.DICT || n.kind == Kind.OBJECT || n.kind == Kind.TEXT || n.kind == Kind.GLOBAL;
   }
 
+  /**
+   * May be a state NumPy's dtype.__setstate__ takes: a tuple of 5 to 9 items with ints at the item size and alignment
+   * places (3 and 4 of 5, 4 and 5 of 6, else 5 and 6), or a value only running the pickle gives.
+   */
+  private static boolean dtypeState(PNode s) {
+    if (s.kind != Kind.TUPLE) return s.kind == Kind.OBJECT && !cython(s) || s.kind == Kind.TEXT || s.kind == Kind.GLOBAL;
+    if (s.size < 5 || s.size > 9) return false;
+    long at = Math.min(s.size - 2, 5);
+    return mayBeInt(s.child("[" + at + "]")) && mayBeInt(s.child("[" + (at + 1) + "]"));
+  }
+
+  /** An int, a bool, or a value only running the pickle gives (an item not kept, past the node budget, too). */
+  private static boolean mayBeInt(PNode n) {
+    return n == null || n.kind == Kind.INT || n.kind == Kind.BOOL || computed(n);
+  }
+
   /** Libraries whose Cython classes real pickles rebuild with a __pyx_unpickle_ helper. */
   private static final List<String> CYTHON = List.of("numpy.random.", "pandas.", "sklearn.", "scipy.");
 
@@ -646,8 +662,9 @@ public final class PickleParser {
         || state.kind == Kind.OBJECT && !cython(state) || state.kind == Kind.TEXT || state.kind == Kind.GLOBAL) {
       obj.mayWrap = true;
     }
-    // A dtype's own BUILD is read below; one given to another reference to it is not (numpy.dtype(d) is d).
-    if (depth == 0 && obj.mayBeDtype && !(obj.value instanceof DType)) r.dtypeChanged = true;
+    // A dtype's own BUILD is read below; one given to another reference to it is not (numpy.dtype(d) is d, and so may be what
+    // any call returns), so any state a dtype takes counts, whatever it is given to.
+    if (depth == 0 && !(obj.value instanceof DType) && (obj.mayBeDtype || dtypeState(state))) r.dtypeChanged = true;
     add(obj, "state", state);
     try {
       Known.afterBuild(obj, state);
@@ -680,7 +697,10 @@ public final class PickleParser {
     PNode shapeNode = attrs.get("'shape'");
     long[] shape = shapeNode == null || shapeNode.kind == Kind.LIST ? null : Known.ints(shapeNode);
     PNode align = attrs.get("'numpy_array_alignment_bytes'");
-    if (r.dtypeChanged || !followed || dt == null || shape == null || align != null && computed(align)) throw new ViewerLimit(UNFOLLOWED);
+    // An item size of 0 or less (a dtype state can give one) makes joblib.load fail or read nothing: not followed.
+    if (r.dtypeChanged || !followed || dt == null || dt.size <= 0 || shape == null || align != null && computed(align)) {
+      throw new ViewerLimit(UNFOLLOWED);
+    }
     if (dt.hasObject()) {
       // Arrays that hold objects are written as a separate pickle at this point.
       PNode inner = new PickleParser(in, lim, r, depth + 1).run();

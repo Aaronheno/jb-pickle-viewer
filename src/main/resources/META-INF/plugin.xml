@@ -33,8 +33,8 @@
     <p>0.1.3: A crafted file could still hide code behind a NumPy array, by changing the array's data type through a
     second reference to it. Such a file now gets a warning that the viewer stopped reading at that array and did not
     check the rest, instead of the all-clear. Names that
-    set an object's saved state (__setstate__, __init__, __setitem__, copy._reconstruct, operator.setitem) are now
-    flagged.</p>
+    set an object's saved state (__setstate__, __init__, __setitem__, copy._reconstruct, operator.setitem), and the gc
+    module, which reaches every object, are now flagged.</p>
     <p>0.1.2: Crafted joblib files that change an array's shape after it is written, or change an object's class
     through its saved state, no longer get the all-clear: the viewer says where it stopped checking. Protocol 0 and 1
     pickles with more than about a million values no longer stop with a false warning about a joblib array (files that
