@@ -81,6 +81,8 @@ public final class PickleParser {
      */
     public boolean viewerLimit;
     public final Set<Global> globals = new LinkedHashSet<>();
+    /** A state was given to a value that may be a dtype built before: the item size of arrays after it is not known. */
+    boolean dtypeChanged;
     int nodes;
     long entries;
     long keptBytes;
@@ -162,6 +164,12 @@ public final class PickleParser {
   private static final Pattern RECONSTRUCT = Pattern.compile("copy_?reg\\.(_reconstructor|__newobj__|__newobj_ex__)");
   /** Told by the last part of the name: re.copyreg._reconstructor and argparse.Namespace.__new__ are the same functions. */
   private static final Set<String> MAKES_INSTANCE = Set.of("_reconstructor", "__newobj__", "__newobj_ex__", "__new__");
+  /** Return an argument, or an item of one, itself: operator.getitem([d], 0) is d. Told by the last part of the name too. */
+  private static final Set<String> SAME = Set.of("getitem", "__getitem__", "max", "min", "next", "iter", "copy", "deepcopy", "reduce",
+      "sum", "get", "pop", "setdefault", "result_type", "promote_types");
+  /** Give their first argument a state, as BUILD does. */
+  private static final Set<String> SETS = Set.of("__setstate__", "__init__", "__setitem__", "__setattr__", "setattr", "setitem");
+  private static final Pattern DTYPE = Pattern.compile("(^|\\.)dtype(\\.|$)");
 
   private final In in;
   private final Limits lim;
@@ -472,7 +480,7 @@ public final class PickleParser {
       throw new ViewerLimit(String.format("The pickle keeps more than %,d values for reuse", lim.maxMemo));
     }
     // Past the node budget only what later opcodes may need is kept: names (for STACK_GLOBAL), classes, dtypes and joblib wrappers.
-    boolean keep = !r.scanOnly || v.kind == Kind.STR || v.kind == Kind.GLOBAL || v.value instanceof DType || v.mayWrap;
+    boolean keep = !r.scanOnly || v.kind == Kind.STR || v.kind == Kind.GLOBAL || v.value instanceof DType || v.mayWrap || v.mayBeDtype;
     memo.put(key, keep ? v : elided);
   }
 
@@ -583,9 +591,15 @@ public final class PickleParser {
     // What a call makes from a NumpyArrayWrapper, the class or an instance, may be one (copy.copy, object.__new__). So may an
     // instance whose class is not a named global: joblib.load then reads an array after its BUILD.
     PNode first = args.kind == Kind.TUPLE && args.childCount() > 0 ? args.children.get(0).value() : null;
-    boolean unknownClass = name == null ? computed(fn)
-        : MAKES_INSTANCE.contains(name.substring(name.lastIndexOf('.') + 1)) && (first == null || first.kind != Kind.GLOBAL);
+    String last = name == null ? null : name.substring(name.lastIndexOf('.') + 1);
+    boolean unknownClass = name == null ? computed(fn) : MAKES_INSTANCE.contains(last) && (first == null || first.kind != Kind.GLOBAL);
     obj.mayWrap = fn.mayWrap || unknownClass;
+    // numpy.dtype(d) is d itself: a state given to the result changes d, which an array after it may use (see build).
+    obj.mayBeDtype = DTYPE.matcher(obj.cls).find() || last != null && SAME.contains(last)
+        || first != null && first.kind == Kind.GLOBAL && DTYPE.matcher(first.value.toString()).find();
+    if (depth == 0 && last != null && ("copy._reconstruct".equals(name) || SETS.contains(last) && (first == null || first.mayBeDtype))) {
+      r.dtypeChanged = true;
+    }
     if (name == null) {
       // Literals cannot be called, and a NumpyArrayWrapper is neither callable nor an argument tuple: pickle.load meets both
       // when it reads joblib array bytes as opcodes, and then fails without calling anything.
@@ -611,11 +625,14 @@ public final class PickleParser {
     return n.kind == Kind.DICT || n.kind == Kind.OBJECT || n.kind == Kind.TEXT || n.kind == Kind.GLOBAL;
   }
 
+  /** Libraries whose Cython classes real pickles rebuild with a __pyx_unpickle_ helper. */
+  private static final List<String> CYTHON = List.of("numpy.random.", "pandas.", "sklearn.", "scipy.");
+
   /** Made by one of Cython's __pyx_unpickle_ helpers: an extension object (numpy's SeedSequence in a BitGenerator's state), no mapping. */
   private static boolean cython(PNode n) {
     if (n.kind != Kind.OBJECT || !(n.value instanceof Global g)) return false;
-    String name = g.name();
-    return name.startsWith("__pyx_unpickle_", name.lastIndexOf('.') + 1);
+    String name = g.name(), full = g.toString();
+    return name.startsWith("__pyx_unpickle_", name.lastIndexOf('.') + 1) && CYTHON.stream().anyMatch(full::startsWith);
   }
 
   private void build() throws IOException {
@@ -629,6 +646,8 @@ public final class PickleParser {
         || state.kind == Kind.OBJECT && !cython(state) || state.kind == Kind.TEXT || state.kind == Kind.GLOBAL) {
       obj.mayWrap = true;
     }
+    // A dtype's own BUILD is read below; one given to another reference to it is not (numpy.dtype(d) is d).
+    if (depth == 0 && obj.mayBeDtype && !(obj.value instanceof DType)) r.dtypeChanged = true;
     add(obj, "state", state);
     try {
       Known.afterBuild(obj, state);
@@ -661,7 +680,7 @@ public final class PickleParser {
     PNode shapeNode = attrs.get("'shape'");
     long[] shape = shapeNode == null || shapeNode.kind == Kind.LIST ? null : Known.ints(shapeNode);
     PNode align = attrs.get("'numpy_array_alignment_bytes'");
-    if (!followed || dt == null || shape == null || align != null && computed(align)) throw new ViewerLimit(UNFOLLOWED);
+    if (r.dtypeChanged || !followed || dt == null || shape == null || align != null && computed(align)) throw new ViewerLimit(UNFOLLOWED);
     if (dt.hasObject()) {
       // Arrays that hold objects are written as a separate pickle at this point.
       PNode inner = new PickleParser(in, lim, r, depth + 1).run();

@@ -142,7 +142,8 @@ public class PickleParserTest {
     assertNotNull(Safety.reason(eval.globals.iterator().next()));
     for (String risky : List.of("posix.system", "nt.system", "subprocess.Popen", "os.path.join", "__builtin__.getattr",
         "builtins.exec", "socket.socket", "ctypes.CDLL", "importlib.import_module", "pickle.loads", "runpy._run_code",
-        "webbrowser.open", "shutil.rmtree", "pty.spawn", "sys.exit", "operator.methodcaller", "types.CodeType")) {
+        "webbrowser.open", "shutil.rmtree", "pty.spawn", "sys.exit", "operator.methodcaller", "types.CodeType", "copy._reconstruct",
+        "operator.setitem", "_operator.setitem")) {
       int dot = risky.lastIndexOf('.');
       assertNotNull(risky, Safety.reason(new Global(risky.substring(0, dot), risky.substring(dot + 1))));
     }
@@ -157,7 +158,7 @@ public class PickleParserTest {
   @Test public void loadersUnderOtherNamesAreFlagged() {
     // The homes of joblib.load, torch.load and numpy's .npy reader, joblib's old wrappers (they read another file), the
     // unpicklers joblib and pandas keep under other names, copies of cloudpickle; then attributes that reach other names
-    // (object.__setattr__, a module's __getattr__ or __loader__) and attributes of the loaders themselves.
+    // (object.__setattr__, a module's __getattr__ or __loader__) or set an object's state, and attributes of the loaders themselves.
     for (String loader : List.of("joblib.numpy_pickle.load", "joblib.numpy_pickle._unpickle", "joblib.numpy_pickle.load_temporary_memmap",
         "joblib.numpy_pickle.load_compatibility", "joblib.numpy_pickle_compat.load_compatibility", "joblib.numpy_pickle.NDArrayWrapper",
         "joblib.numpy_pickle.ZNDArrayWrapper", "joblib.numpy_pickle_compat.ZNDArrayWrapper", "joblib.numpy_pickle.Unpickler",
@@ -173,7 +174,8 @@ public class PickleParserTest {
     }
     for (Global g : List.of(new Global("builtins", "object.__setattr__"), new Global("builtins", "object.__delattr__"),
         new Global("numpy", "__getattr__"), new Global("joblib.numpy_pickle", "Unpickler.load"), new Global("numpy", "load.__call__"),
-        new Global("torch", "serialization.load"), new Global("json", "__loader__.load_module"), new Global("json", "__spec__.loader"))) {
+        new Global("torch", "serialization.load"), new Global("json", "__loader__.load_module"), new Global("json", "__spec__.loader"),
+        new Global("numpy", "dtype.__setstate__"), new Global("mymod", "Thing.__init__"), new Global("collections", "OrderedDict.__setitem__"))) {
       assertNotNull(g.toString(), Safety.reason(g));
     }
   }
@@ -291,14 +293,59 @@ public class PickleParserTest {
     assertStopped(PickleParser.parse(repeated(head, slotted, 80_000, changed), -1), "does not follow");
   }
 
+  /** A BitGenerator as numpy 2 pickles it, with the state (dict, SeedSequence); {@code seed} names the SeedSequence's maker. */
+  private static byte[] bitGenerator(String seed) {
+    return b("cnumpy.random._pickle\n__bit_generator_ctor\ncnumpy.random._mt19937\nMT19937\n", 0x85, "R}U", 13, "bit_generatorU", 7,
+        "MT19937sc", seed, "\n(cnumpy.random.bit_generator\nSeedSequence\nJ", le(65708578, 4), "NtR(K", 1, 'K', 0, ")K", 4, ")tb", 0x86, 'b');
+  }
+
   @Test public void numpyBitGeneratorStatesAreNotSlotStates() {
     // numpy 2 pickles a BitGenerator (in scikit-learn's boosting models) with the state (dict, SeedSequence). The
     // SeedSequence comes from Cython's __pyx_unpickle_ helper, an extension object rather than a mapping: no __class__ in it.
-    byte[] seed = b("cnumpy.random.bit_generator\n__pyx_unpickle_SeedSequence\n(cnumpy.random.bit_generator\nSeedSequence\nJ", le(65708578, 4),
-        "NtR(K", 1, 'K', 0, ")K", 4, ")tb");
-    PickleParser.Result r = parse(b(0x80, 2, "cnumpy.random._pickle\n__bit_generator_ctor\ncnumpy.random._mt19937\nMT19937\n", 0x85, "R}U", 13,
-        "bit_generatorU", 7, "MT19937s", seed, 0x86, "b."));
+    PickleParser.Result r = parse(b(0x80, 2, bitGenerator("numpy.random.bit_generator\n__pyx_unpickle_SeedSequence"), '.'));
     assertNull(r.error, r.error);
+    // Only in the libraries that have such helpers: elsewhere the name says nothing about what the helper returns.
+    assertStopped(parse(b(0x80, 2, bitGenerator("mymod\n__pyx_unpickle_x"), '.')), "does not follow");
+  }
+
+  @Test public void numpyRandomStatesAndMaskedArraysAreStillFollowed() {
+    // Their states are tuples that start with an int, as a dtype's do: the arrays in and after them are still read.
+    byte[] randomState = b("cnumpy.random._pickle\n__randomstate_ctor\n(", bitGenerator("numpy.random.bit_generator\n__pyx_unpickle_SeedSequence"),
+        "tR}(U", 13, "bit_generatorU", 7, "MT19937U", 5, "state}(U", 3, "key", wrapper("u4", 2), new byte[8], 'U', 3, "posK", 22, "uU", 9,
+        "has_gaussK", 0, 'U', 5, "gaussG", new byte[8], "ub");
+    byte[] i8 = b("cnumpy\ndtype\nU", 2, "i8", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "<NNNJ", le(-1, 4), 'J', le(-1, 4), 'K', 0, "tb");
+    byte[] masked = b("cnumpy.ma.core\n_mareconstruct\n(cnumpy.ma.core\nMaskedArray\ncnumpy\nndarray\nK", 0, 0x85, 'U', 1, "btR(K", 1, 'K', 3,
+        0x85, i8, 0x89, 'C', 24, new byte[24], 'C', 3, new byte[3], "Ntb");
+    for (byte[] before : List.of(randomState, masked)) {
+      PickleParser.Result r = parse(b(0x80, 2, before, '0', wrapper("u1", 5), new byte[5], '.'));
+      assertNull(r.error, r.error);
+      assertEquals(before == masked ? 1 : 2, r.joblibArrays);
+      assertEquals(PNode.Kind.ARRAY, r.root.kind);
+    }
+  }
+
+  @Test public void dtypesGivenAStateThroughAnotherReferenceStopTheArraysAfter() {
+    // dtype('S100') kept for reuse and an array of it, read at 100 bytes an item. Before the array, a state that makes items
+    // 10 bytes is given to what a call returns: these return d itself (numpy.dtype(d) is d), or may.
+    byte[] d = b("cnumpy\ndtype\nU", 4, "S100", 0x89, 0x88, 0x87, "R(K", 3, 'U', 1, "|NNNK", 100, 'K', 1, 'K', 0, "tbq", 0, '0');
+    byte[] ten = b("(K", 3, 'U', 1, "|NNNK", 10, 'K', 1, 'K', 0, 't');
+    byte[] array = b("cjoblib.numpy_pickle\nNumpyArrayWrapper\n)", 0x81, "}(U", 5, "dtypeh", 0, 'U', 5, "shapeK", 1, 0x85, 'U', 5, "orderU", 1,
+        "Cub", new byte[100], '.');
+    PickleParser.Result r = parse(b(0x80, 4, d, array));
+    assertNull(r.error, r.error);
+    assertEquals(1, r.joblibArrays);
+    for (String made : List.of("numpy\ndtype", "numpy._core.multiarray\ndtype", "numpy\ndtype.__new__", "builtins\ntype.__call__",
+        "operator\ngetitem", "_operator\ngetitem", "operator\n__getitem__", "builtins\nmax", "__builtin__\nmin", "builtins\nnext",
+        "builtins\niter", "copy\ncopy", "copy\ndeepcopy", "functools\nreduce", "builtins\nsum", "builtins\ndict.get", "builtins\ndict.pop",
+        "builtins\ndict.setdefault", "numpy\nresult_type", "numpy\npromote_types")) {
+      byte[] arg = made.equals("builtins\ntype.__call__") ? b("cnumpy\ndtype\nh", 0) : b('h', 0);
+      assertStopped(parse(b(0x80, 4, d, 'c', made, "\n(", arg, "tR", ten, "b0", array)), "does not follow");
+    }
+    // The same state given by a call.
+    for (String sets : List.of("numpy\ndtype.__setstate__", "numpy\ndtype.__init__", "collections\nOrderedDict.__setitem__", "builtins\nsetattr",
+        "operator\nsetitem", "copy\n_reconstruct")) {
+      assertStopped(parse(b(0x80, 4, d, 'c', sets, "\n(h", 0, ten, "tR0", array)), "does not follow");
+    }
   }
 
   @Test public void aSmallZlibFileOfNonesStopsAtTheStackLimit() throws IOException {

@@ -78,11 +78,13 @@ public final class Safety {
       Map.entry("pandas.compat.pickle_compat.loads", NESTED), Map.entry("pandas.compat.pickle_compat.load", NESTED),
       Map.entry("pandas.compat.pickle_compat.Unpickler", NESTED), Map.entry("pandas.read_hdf", NESTED),
       Map.entry("pandas.io.pytables.read_hdf", NESTED), Map.entry("pandas.HDFStore", NESTED),
-      Map.entry("pandas.io.pytables.HDFStore", NESTED));
+      Map.entry("pandas.io.pytables.HDFStore", NESTED),
+      // Give an object the file built before a new state: a NumPy dtype, say, which then changes how arrays after it are read.
+      Map.entry("copy._reconstruct", ATTR), Map.entry("operator.setitem", ATTR), Map.entry("_operator.setitem", ATTR));
 
-  /** Attributes that reach other objects by name, whatever they belong to. */
+  /** Attributes that reach other objects by name, or set the state of one, whatever they belong to. */
   private static final Set<String> REACH = Set.of("__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__",
-      "__getattr__", "__setattr__", "__delattr__", "__loader__", "__spec__");
+      "__getattr__", "__setattr__", "__delattr__", "__loader__", "__spec__", "__setstate__", "__init__", "__setitem__");
 
   /**
    * Why loading a pickle that references {@code g} is risky, or null when the name is not known to be risky. This is a list

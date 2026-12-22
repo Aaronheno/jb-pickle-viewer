@@ -39,6 +39,8 @@ public final class PNode {
   boolean setsClass;
   /** Fetched again by GET or DUP, so a call may have changed it since it was made. */
   boolean reused;
+  /** Made by numpy.dtype or by a call that can return its argument itself: it may be a dtype the file built before. */
+  boolean mayBeDtype;
 
   public PNode(Kind kind) { this.kind = kind; }
 

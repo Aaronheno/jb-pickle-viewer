@@ -245,7 +245,24 @@ public class ViewerEditorTest extends BasePlatformTestCase {
     for (Object[] c : cases) {
       List<String> texts = openedBanners("changed.joblib", (byte[]) c[1]);
       assertWarned((String) c[0], texts);
-      assertTrue(c[0] + ": " + texts, texts.stream().anyMatch(t -> t.contains("not checked")));
+      assertTrue(c[0] + ": " + texts, texts.stream().anyMatch(t -> t.contains("does not follow")));
+    }
+  }
+
+  public void testDtypesChangedThroughAnotherReferenceAreNotFollowed() throws Exception {
+    // numpy.dtype(d) and operator.getitem([d], 0) are d itself, a dtype('S100') kept for reuse: a state given to either makes
+    // its items 10 bytes. joblib.load then reads 10 bytes of the array below and runs PAYLOAD; reading 100, the viewer did not.
+    byte[] d = Bytes.b(dtype("S100"), '(', 'K', 3, u("|"), "NNN", 'K', 100, 'K', 1, 'K', 0, "tbq", 0, '0');
+    byte[] ten = Bytes.b('(', 'K', 3, u("|"), "NNN", 'K', 10, 'K', 1, 'K', 0, 't');
+    byte[] array = Bytes.b(WRAPPER, "}(", state(Bytes.b('h', 0), shape(1)), "ub", 'C', 98, new byte[8], PAYLOAD, new byte[90 - PAYLOAD.length], '.');
+    List<Object[]> cases = List.of(
+        new Object[]{"numpy.dtype(d)", Bytes.b(0x80, 2, d, "cnumpy\ndtype\nh", 0, 0x85, 'R', ten, "b0", array)},
+        new Object[]{"operator.getitem([d], 0)", Bytes.b(0x80, 2, d, "coperator\ngetitem\n(]h", 0, "aK", 0, "tR", ten, "b0", array)},
+        new Object[]{"numpy.dtype.__setstate__", Bytes.b(0x80, 4, d, "cnumpy\ndtype.__setstate__\n(cnumpy\ndtype\nh", 0, 0x85, 'R', ten, "tR0", array)});
+    for (Object[] c : cases) {
+      List<String> texts = openedBanners("dtype.joblib", (byte[]) c[1]);
+      assertWarned((String) c[0], texts);
+      assertTrue(c[0] + ": " + texts, texts.stream().anyMatch(t -> t.contains("does not follow")));
     }
   }
 
