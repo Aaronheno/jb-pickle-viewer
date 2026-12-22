@@ -36,7 +36,9 @@ public final class Safety {
       Map.entry("importlib", IMPORT), Map.entry("imp", IMPORT), Map.entry("zipimport", IMPORT), Map.entry("pkgutil", IMPORT),
       Map.entry("ctypes", NATIVE), Map.entry("_ctypes", NATIVE), Map.entry("cffi", NATIVE),
       Map.entry("pickle", NESTED), Map.entry("_pickle", NESTED), Map.entry("cPickle", NESTED), Map.entry("marshal", NESTED),
-      Map.entry("shelve", NESTED), Map.entry("dill", CODE), Map.entry("cloudpickle", CODE),
+      Map.entry("shelve", NESTED), Map.entry("dill", CODE), Map.entry("cloudpickle", CODE), Map.entry("pickle5", NESTED),
+      Map.entry("joblib.externals", CODE), Map.entry("ray.cloudpickle", CODE), Map.entry("pyspark.cloudpickle", CODE),
+      Map.entry("srsly.cloudpickle", CODE), Map.entry("torch.hub", CODE), Map.entry("torch.package", CODE),
       Map.entry("numpy.testing", CODE), Map.entry("logging.config", IMPORT));
 
   /** Single names inside otherwise harmless modules. */
@@ -57,10 +59,30 @@ public final class Safety {
       Map.entry("torch.load", NESTED), Map.entry("joblib.numpy_pickle_compat.NDArrayWrapper", NESTED),
       Map.entry("copyreg.add_extension", IMPORT), Map.entry("copy_reg.add_extension", IMPORT),
       Map.entry("numpy.lib._npyio_impl.load", NESTED), Map.entry("numpy.lib.npyio.load", NESTED),
-      Map.entry("numpy.ctypeslib.load_library", NATIVE));
+      Map.entry("numpy.ctypeslib.load_library", NATIVE),
+      // Where joblib.load, torch.load and numpy's .npy reader live, joblib's old wrappers (they read another file), and the
+      // unpicklers joblib and pandas keep under other names.
+      Map.entry("joblib.numpy_pickle.load", NESTED), Map.entry("joblib.numpy_pickle._unpickle", NESTED),
+      Map.entry("joblib.numpy_pickle.load_temporary_memmap", NESTED), Map.entry("joblib.numpy_pickle.load_compatibility", NESTED),
+      Map.entry("joblib.numpy_pickle_compat.load_compatibility", NESTED), Map.entry("joblib.numpy_pickle.NDArrayWrapper", NESTED),
+      Map.entry("joblib.numpy_pickle.ZNDArrayWrapper", NESTED), Map.entry("joblib.numpy_pickle_compat.ZNDArrayWrapper", NESTED),
+      Map.entry("joblib.numpy_pickle.Unpickler", NESTED), Map.entry("joblib.numpy_pickle.NumpyUnpickler", NESTED),
+      Map.entry("joblib.numpy_pickle_utils.Unpickler", NESTED), Map.entry("joblib.numpy_pickle_compat.Unpickler", NESTED),
+      Map.entry("joblib.numpy_pickle_compat.ZipNumpyUnpickler", NESTED),
+      Map.entry("torch.serialization.load", NESTED), Map.entry("torch.serialization._load", NESTED),
+      Map.entry("torch.serialization._legacy_load", NESTED), Map.entry("torch.storage._load_from_bytes", NESTED),
+      Map.entry("torch.jit.load", NESTED), Map.entry("torch.jit._serialization.load", NESTED),
+      Map.entry("torch.utils.model_zoo.load_url", NESTED),
+      Map.entry("numpy.lib.format.read_array", NESTED), Map.entry("numpy.lib._format_impl.read_array", NESTED),
+      Map.entry("numpy.lib.npyio.NpzFile", NESTED), Map.entry("numpy.lib._npyio_impl.NpzFile", NESTED),
+      Map.entry("pandas.compat.pickle_compat.loads", NESTED), Map.entry("pandas.compat.pickle_compat.load", NESTED),
+      Map.entry("pandas.compat.pickle_compat.Unpickler", NESTED), Map.entry("pandas.read_hdf", NESTED),
+      Map.entry("pandas.io.pytables.read_hdf", NESTED), Map.entry("pandas.HDFStore", NESTED),
+      Map.entry("pandas.io.pytables.HDFStore", NESTED));
 
   /** Attributes that reach other objects by name, whatever they belong to. */
-  private static final Set<String> REACH = Set.of("__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__");
+  private static final Set<String> REACH = Set.of("__dict__", "__getattribute__", "__globals__", "__builtins__", "__subclasses__",
+      "__getattr__", "__setattr__", "__delattr__", "__loader__", "__spec__");
 
   /**
    * Why loading a pickle that references {@code g} is risky, or null when the name is not known to be risky. This is a list
@@ -68,25 +90,46 @@ public final class Safety {
    */
   public static String reason(PNode.Global g) {
     String full = g.toString(), q = QUALIFIED.get(full);
+    // Also attributes of those: numpy + "load.__call__". Their keys have two to four parts.
+    for (int dot = full.indexOf('.'), parts = 1; q == null && dot >= 0 && parts < 4; parts++) {
+      dot = full.indexOf('.', dot + 1);
+      if (dot > 0) q = QUALIFIED.get(full.substring(0, dot));
+    }
     if (q != null) return q;
-    String module = g.module();
-    if (module.equals("builtins") || module.equals("__builtin__") || module.equals("__builtins__")) q = NAMES.get(g.name());
     // Whole modules, also when a dotted name walks into one: numpy + "testing.runstring". Their keys have one or two parts.
     int one = full.indexOf('.'), two = one < 0 ? -1 : full.indexOf('.', one + 1);
-    if (q == null && one >= 0) q = MODULES.get(two < 0 ? full : full.substring(0, two));
+    if (one >= 0) q = MODULES.get(two < 0 ? full : full.substring(0, two));
     if (q == null) q = MODULES.get(one < 0 ? full : full.substring(0, one));
     if (q != null) return q;
     // pickle.load looks a dotted name up one attribute at a time, and any step can be a risky module or builtin under
-    // another name: posixpath + "os.system", random + "_os.system", builtins + "abs.__self__.eval".
+    // another name: posixpath + "os.system", random + "_os.system", builtins + "abs.__self__.eval", inspect + "types.FunctionType".
+    // A builtin's name counts only after a step that can be the builtins module (keras + "Model.compile" is a method), or as
+    // an alias that says so (tarfile.bltn_open); open and __import__ count after any step, as methods called open open files
+    // (Path.open) and nothing else is called __import__.
+    String module = g.module(), prev = module.substring(module.lastIndexOf('.') + 1);
     boolean dotted = g.name().indexOf('.') >= 0;
     for (String part : g.name().split("\\.")) {
       if (REACH.contains(part)) return ATTR;
+      String bare = bare(part);
+      boolean alias = bare.startsWith("builtin_") || bare.startsWith("bltn_");
+      q = NAMES.get(alias ? bare.substring(bare.indexOf('_') + 1) : part);
+      if (q != null && (alias || builtins(prev) || dotted && (part.equals("open") || part.equals("__import__")))) return q;
       if (!dotted) break;
-      int i = 0;
-      while (i < part.length() && part.charAt(i) == '_') i++;
-      q = NAMES.getOrDefault(part, MODULES.get(part.substring(i)));
+      q = MODULES.getOrDefault(bare, QUALIFIED.get(bare(prev) + "." + part));
       if (q != null) return q;
+      prev = part;
     }
     return null;
+  }
+
+  /** A step that can be the builtins module: builtins, __builtin__, six.moves.builtins, enum's bltns, abs.__self__. */
+  private static boolean builtins(String step) {
+    return step.equals("__self__") || step.contains("builtin") || step.contains("bltn");
+  }
+
+  private static String bare(String part) {
+    int i = 0;
+    while (i < part.length() && part.charAt(i) == '_') i++;
+    return part.substring(i);
   }
 }

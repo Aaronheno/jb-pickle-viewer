@@ -212,6 +212,54 @@ public class ViewerEditorTest extends BasePlatformTestCase {
       assertWarned("file " + i, texts);
       assertTrue(texts.toString(), texts.stream().anyMatch(t -> t.contains("longer than this viewer keeps")));
     }
+    // One such name used three times is one name.
+    byte[] thrice = Bytes.b(0x80, 4, "cbuiltins\n", name, "\n0cbuiltins\n", name, "\n0cbuiltins\n", name, "\n0N.");
+    assertTrue(banners(pickleView(thrice).component()).contains(
+        "Names 1 global(s) longer than this viewer keeps, so only their start was checked. Treat the file as untrusted."));
+  }
+
+  public void testShapeItemsAndClassesChangedAfterwardsAreNotFollowed() throws Exception {
+    // Each makes joblib.load read array bytes that the viewer read differently, so it saw no os.system and called the file
+    // safe. The class comes from a lookup that names nothing on the viewer's list.
+    byte[] cls = Bytes.b("coperator\ngetitem\n(cbuiltins\ndict\n(cinspect\ngetmembers\n(cjoblib\nnumpy_pickle\ntRtR", u("NumpyArrayWrapper"), "tR");
+    byte[] attrs = Bytes.b("}(", state(dtype("u1"), shape(5)), 'u');
+    byte[] namespace = Bytes.b(0x80, 2, "cargparse\nNamespace\n)", 0x81);
+    // joblib.load reads 60 bytes of array data and then runs PAYLOAD; reading 5, the viewer took PAYLOAD for bytes.
+    byte[] sixty = Bytes.b("NNNNN", 'C', 53 + PAYLOAD.length, new byte[53], PAYLOAD, "N.");
+    byte[] setitem = Bytes.b("coperator\nsetitem\n(", 'h', 1);
+    List<Object[]> cases = List.of(
+        // SETITEM replaces an item of a list: joblib.load reads shape [60, 1], 60 bytes; the viewer read (0, 1, 60), none.
+        new Object[]{"an item of the shape list replaced", Bytes.b(0x80, 2, WRAPPER, "}(", state(dtype("u1"), Bytes.b("](K", 0, 'K', 1, "eK", 0, 'K', 60, 's')),
+            "ub", 'C', 58 + PAYLOAD.length, new byte[58], PAYLOAD, "N.")},
+        // The same through a call, on the shape list or on the state dict, both kept for reuse.
+        new Object[]{"the shape list changed by a call", Bytes.b(0x80, 2, "]q", 1, 'K', 5, "a0", setitem, 'K', 0, 'K', 60, "tR0", WRAPPER, "}(",
+            state(dtype("u1"), Bytes.b('h', 1)), "ub", sixty)},
+        new Object[]{"the state dict changed by a call", Bytes.b(0x80, 2, WRAPPER, "}q", 1, '(', state(dtype("u1"), shape(5)), 'u', setitem,
+            u("shape"), 'K', 60, 0x85, "tR0b", sixty)},
+        // joblib.load sets the items of a slot state with setattr, __class__ too: the object becomes a NumpyArrayWrapper.
+        new Object[]{"__class__ in a slot state", Bytes.b(namespace, attrs, '}', u("__class__"), cls, 's', 0x86, 'b', hidden(), '.')},
+        new Object[]{"__class__ as a key a call makes", Bytes.b(namespace, attrs, "}cbuiltins\nstr\n(", u("__class__"), "tR", cls, 's', 0x86, 'b',
+            hidden(), '.')},
+        new Object[]{"a slot state a call makes", Bytes.b(namespace, attrs, "cbuiltins\ndict\n(((", u("__class__"), cls, "tltR", 0x86, 'b', hidden(), '.')},
+        new Object[]{"the pair made by a call", Bytes.b(namespace, "cbuiltins\ntuple\n((", attrs, '}', u("__class__"), cls, "sltRb", hidden(), '.')});
+    for (Object[] c : cases) {
+      List<String> texts = openedBanners("changed.joblib", (byte[]) c[1]);
+      assertWarned((String) c[0], texts);
+      assertTrue(c[0] + ": " + texts, texts.stream().anyMatch(t -> t.contains("not checked")));
+    }
+  }
+
+  public void testJoblibObjectArraysReadAsPickleLoadReadsThemSayWhereTheCheckStopped() throws Exception {
+    // As joblib saves a scikit-learn ColumnTransformer: the first array is an object array, which joblib writes as a pickle
+    // of its own. pickle.load reads it in the same memo as the rest, so its BINGET 3 is the estimator, not 'numpy',
+    // and a STACK_GLOBAL takes its module from an object. Whether that object is a str is only known by running the file.
+    byte[] data = Bytes.b(0x80, 4, su("mymod"), 0x94, su("Est"), 0x94, 0x93, 0x94, ')', 0x81, 0x94, '}', 0x94, '(', su("names_"),
+        WRAPPER, "}(", state(dtype("O8"), shape(1)), "ub",
+        0x80, 4, su("numpy"), 0x94, su("a"), 0x94, su("b"), 0x94, su("numpy"), 0x94, 'h', 3, su("dtype"), 0x93, '.', "ub.");
+    List<String> texts = openedBanners("estimator.joblib", data);
+    assertWarned("object array", texts);
+    assertTrue(texts.toString(), texts.contains("Read with pickle.load instead of joblib.load, this file was not fully checked. A STACK_GLOBAL "
+        + "takes its name from a value only running the pickle gives, so this viewer stopped reading at byte 198. Load it only if you trust its source."));
   }
 
   public void testWrappersOfALookedUpClassAreNotFollowed() throws Exception {
@@ -315,8 +363,8 @@ public class ViewerEditorTest extends BasePlatformTestCase {
     for (int i = 0; i < afters.size(); i++) {
       byte[] after = afters.get(i);
       List<String> texts = openedBanners("stopped" + i + ".pkl", Bytes.b(0x80, 2, PickleParserTest.wrapper("u1", after.length), after, '.'));
-      assertTrue(texts.toString(), texts.contains("The bytes after this file's joblib arrays were not checked as pickle code, "
-          + "which is how pickle.load would read them. Load it only if you trust its source."));
+      assertTrue(texts.toString(), texts.stream().anyMatch(t -> t.startsWith("Read with pickle.load instead of joblib.load, this file was "
+          + "not fully checked. ") && t.contains("so this viewer stopped reading at byte ") && t.endsWith("Load it only if you trust its source.")));
       assertFalse(texts.toString(), texts.contains(NOTHING_KNOWN));
     }
   }

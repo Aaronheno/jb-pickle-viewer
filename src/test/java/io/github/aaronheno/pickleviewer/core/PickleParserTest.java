@@ -147,9 +147,51 @@ public class PickleParserTest {
       assertNotNull(risky, Safety.reason(new Global(risky.substring(0, dot), risky.substring(dot + 1))));
     }
     for (String fine : List.of("numpy.dtype", "collections.OrderedDict", "copyreg._reconstructor", "builtins.set",
-        "ossaudiodev.open", "posixpath.join", "pandas.core.frame.DataFrame", "sklearn.pipeline.Pipeline", "builtins.slice")) {
+        "ossaudiodev.open", "posixpath.join", "pandas.core.frame.DataFrame", "sklearn.pipeline.Pipeline", "builtins.slice",
+        "joblib.numpy_pickle.NumpyArrayWrapper", "torch._utils._rebuild_tensor_v2", "torch.serialization._get_layout")) {
       int dot = fine.lastIndexOf('.');
       assertNull(fine, Safety.reason(new Global(fine.substring(0, dot), fine.substring(dot + 1))));
+    }
+  }
+
+  @Test public void loadersUnderOtherNamesAreFlagged() {
+    // The homes of joblib.load, torch.load and numpy's .npy reader, joblib's old wrappers (they read another file), the
+    // unpicklers joblib and pandas keep under other names, copies of cloudpickle; then attributes that reach other names
+    // (object.__setattr__, a module's __getattr__ or __loader__) and attributes of the loaders themselves.
+    for (String loader : List.of("joblib.numpy_pickle.load", "joblib.numpy_pickle._unpickle", "joblib.numpy_pickle.load_temporary_memmap",
+        "joblib.numpy_pickle.load_compatibility", "joblib.numpy_pickle_compat.load_compatibility", "joblib.numpy_pickle.NDArrayWrapper",
+        "joblib.numpy_pickle.ZNDArrayWrapper", "joblib.numpy_pickle_compat.ZNDArrayWrapper", "joblib.numpy_pickle.Unpickler",
+        "joblib.numpy_pickle.NumpyUnpickler", "joblib.numpy_pickle_utils.Unpickler", "joblib.numpy_pickle_compat.Unpickler",
+        "joblib.numpy_pickle_compat.ZipNumpyUnpickler", "torch.serialization.load", "torch.serialization._load",
+        "torch.serialization._legacy_load", "torch.storage._load_from_bytes", "torch.jit.load", "torch.jit._serialization.load",
+        "torch.hub.load", "torch.package.PackageImporter", "torch.utils.model_zoo.load_url", "numpy.lib.format.read_array",
+        "numpy.lib._format_impl.read_array", "numpy.lib.npyio.NpzFile", "numpy.lib._npyio_impl.NpzFile",
+        "pandas.compat.pickle_compat.loads", "pandas.compat.pickle_compat.Unpickler", "pandas.read_hdf", "pickle5.loads",
+        "joblib.externals.cloudpickle.loads", "ray.cloudpickle.loads")) {
+      int dot = loader.lastIndexOf('.');
+      assertNotNull(loader, Safety.reason(new Global(loader.substring(0, dot), loader.substring(dot + 1))));
+    }
+    for (Global g : List.of(new Global("builtins", "object.__setattr__"), new Global("builtins", "object.__delattr__"),
+        new Global("numpy", "__getattr__"), new Global("joblib.numpy_pickle", "Unpickler.load"), new Global("numpy", "load.__call__"),
+        new Global("torch", "serialization.load"), new Global("json", "__loader__.load_module"), new Global("json", "__spec__.loader"))) {
+      assertNotNull(g.toString(), Safety.reason(g));
+    }
+  }
+
+  @Test public void builtinNamesCountOnlyWhereTheyCanBeTheBuiltin() {
+    // A method called compile is not the builtin compile; the builtin reached through the builtins module still is. Methods
+    // called open still count: pathlib.Path.open opens files.
+    for (Global fine : List.of(new Global("keras", "Model.compile"), new Global("torch.nn", "Module.eval"), new Global("myapp", "Cli.exit"),
+        new Global("re", "compile"), new Global("myapp.models", "Model.compile"), new Global("builtins", "Model.compile"))) {
+      assertNull(fine.toString(), Safety.reason(fine));
+    }
+    for (Global risky : List.of(new Global("builtins", "compile"), new Global("__builtin__", "compile"), new Global("__builtins__", "compile"),
+        new Global("builtins", "abs.__self__.compile"), new Global("gzip", "builtins.compile"), new Global("myapp", "_builtins.compile"),
+        new Global("six.moves.builtins", "compile"), new Global("future.builtins", "exec"), new Global("collections", "__builtins__.compile"),
+        new Global("dbm.dumb", "_io.open"), new Global("pathlib", "Path.open"), new Global("inspect", "types.FunctionType"),
+        new Global("enum", "bltns.compile"), new Global("tarfile", "bltn_open"), new Global("bz2", "_builtin_open"),
+        new Global("mymod", "helpers.__import__"))) {
+      assertNotNull(risky.toString(), Safety.reason(risky));
     }
   }
 
@@ -224,6 +266,39 @@ public class PickleParserTest {
     // The values read before the stop are listed, but no more than any other container lists.
     r = PickleParser.parse(repeated(b(0x80, 2), b('N'), 1_000_001, b('.')), -1);
     assertEquals(10_000, r.root.childCount());
+  }
+
+  @Test public void classesPastTheKeptReserveAreStillKnown() {
+    // Protocols 0 and 1 make plain objects with copy_reg._reconstructor(cls, object, None). Past the node budget and the
+    // reserve of kept items that tuple kept no items, so the class looked unknown (joblib.load could then read an array
+    // after the object) and reading stopped, with a warning, in real files of more than about 1.2 million values.
+    byte[] object = b("ccopy_reg\n_reconstructor\n(cmymod\nPoint\nc__builtin__\nobject\nNtR(dS'x'\nI1\nsba");
+    PickleParser.Result r = PickleParser.parse(repeated(b("(lp0\n", "Na".repeat(1_000_000)), object, 50_000, b("cos\nsystem\na.")), -1);
+    assertNull(r.error, r.error);
+    assertTrue(r.scanOnly);
+    assertTrue(r.globals.toString(), r.globals.contains(new Global("os", "system")));
+  }
+
+  @Test public void slotStatesThatSetTheClassStopReadingPastTheKeptReserveToo() {
+    // joblib.load's unpickler sets each item of a slot state (the second of a (state, slot state) pair) with setattr, so a
+    // "__class__" item can turn an object into a NumpyArrayWrapper, and joblib.load then reads array bytes after it.
+    // Objects with __slots__ have such pairs: past the reserve of kept items they must still be told apart.
+    byte[] head = b(0x80, 2, ']', "Na".repeat(1_000_000));
+    byte[] slotted = b("cmymod\nSlotted\n)", 0x81, "N}(U", 1, "aK", 1, 'u', 0x86, "b0");
+    PickleParser.Result r = PickleParser.parse(repeated(head, slotted, 80_000, b('.')), -1);
+    assertNull(r.error, r.error);
+    byte[] changed = b("cmymod\nSlotted\n)", 0x81, "N}U", 9, "__class__cmymod\nfind_class\n)Rs", 0x86, "b0.");
+    assertStopped(PickleParser.parse(repeated(head, slotted, 80_000, changed), -1), "does not follow");
+  }
+
+  @Test public void numpyBitGeneratorStatesAreNotSlotStates() {
+    // numpy 2 pickles a BitGenerator (in scikit-learn's boosting models) with the state (dict, SeedSequence). The
+    // SeedSequence comes from Cython's __pyx_unpickle_ helper, an extension object rather than a mapping: no __class__ in it.
+    byte[] seed = b("cnumpy.random.bit_generator\n__pyx_unpickle_SeedSequence\n(cnumpy.random.bit_generator\nSeedSequence\nJ", le(65708578, 4),
+        "NtR(K", 1, 'K', 0, ")K", 4, ")tb");
+    PickleParser.Result r = parse(b(0x80, 2, "cnumpy.random._pickle\n__bit_generator_ctor\ncnumpy.random._mt19937\nMT19937\n", 0x85, "R}U", 13,
+        "bit_generatorU", 7, "MT19937s", seed, 0x86, "b."));
+    assertNull(r.error, r.error);
   }
 
   @Test public void aSmallZlibFileOfNonesStopsAtTheStackLimit() throws IOException {
@@ -424,6 +499,22 @@ public class PickleParserTest {
     assertEquals(Formats.Kind.PICKLE, sniff("cos\nsystem\n(S'echo PWNED'\ntR.\n"));
     byte[] big = b("(lp0\n", "I1\na".repeat(2_000), ".\n");
     assertEquals(Formats.Kind.PICKLE, Formats.sniff(java.util.Arrays.copyOf(big, Formats.HEAD), big.length));
+  }
+
+  @Test public void textThatOnlyStartsLikeAPickleIsText() {
+    // "N." is a pickle of None, so these notes read as None followed by text. pickle.load would return plain data from
+    // them and run nothing, so calling them text hides nothing.
+    for (String text : List.of("N.B. The models in this folder were trained in March.\n", "N. Smith, notes\n", "Mrs. Smith's notes\n",
+        "Greetings. These are notes.\n")) {
+      assertEquals(text, Formats.Kind.UNKNOWN, sniff(text));
+    }
+    // Protocol 0 pickles stay pickles: with a line break a text editor adds, one after another, naming a global, or followed
+    // by a second pickle that runs past the part read here.
+    for (String pickle : List.of("(dp0\nS'a'\np1\nI1\ns.\n", "(dp0\nS'a'\np1\nI1\ns.\r\n", "N.N.", "N.(lp0\nI1\na.", "N.cos\nsystem\n(S'x'\ntR.junk")) {
+      assertEquals(pickle, Formats.Kind.PICKLE, sniff(pickle));
+    }
+    byte[] second = b("N.(lp0\n", "I1\na".repeat(2_000), ".");
+    assertEquals(Formats.Kind.PICKLE, Formats.sniff(java.util.Arrays.copyOf(second, Formats.HEAD), second.length));
   }
 
   private static Formats.Kind sniff(String text) {

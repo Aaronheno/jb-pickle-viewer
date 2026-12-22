@@ -42,14 +42,22 @@ public final class Formats {
 
   /**
    * Protocol 0 and 1 pickles have no header: their start must read as valid opcodes, up to STOP or to the end of the head.
-   * Whatever follows STOP does not matter, as pickle.load never reads it.
+   * Whatever follows STOP does not matter, as pickle.load never reads it, except that text such as "N.B." starts with a
+   * pickle of None: plain data followed by what is no pickle is text, unless only line breaks follow, or a pickle the head cuts.
    */
   private static boolean textPickle(byte[] head, long length) {
     if (head.length == 0) return false;
     PickleParser.Limits lim = new PickleParser.Limits();
     lim.maxNodes = 50_000;
     PickleParser.Result r = PickleParser.parse(new ByteArrayInputStream(head), length, lim);
-    return r.error == null || r.truncated && head.length < length && r.bytesRead == head.length;
+    if (r.error != null) return r.truncated && head.length < length && r.bytesRead == head.length;
+    if (r.trailing == null || !r.globals.isEmpty() || r.extensionCodes > 0) return true;
+    lim.maxPickles = r.pickles;
+    int end = (int) PickleParser.parse(new ByteArrayInputStream(head), length, lim).bytesRead, i = end;
+    while (i < head.length && (head[i] == '\n' || head[i] == '\r')) i++;
+    if (i == length) return true;
+    PickleParser.Result rest = PickleParser.parse(new ByteArrayInputStream(head, end, head.length - end), length - end, new PickleParser.Limits());
+    return rest.error == null || rest.truncated && head.length < length && rest.bytesRead == head.length - end;
   }
 
   /** True when the file is a pickle or a compressed pickle (joblib), as opposed to, say, a text .pkl file. */

@@ -69,8 +69,8 @@ public final class PickleParser {
     /** Calls of an object the file itself builds (the result of another call, say): what they run is only known by running the pickle. */
     public int computedCalls;
     public boolean globalsCut;
-    /** Globals whose module or name is longer than this viewer keeps: only their start was checked. */
-    public int cutNames;
+    /** Globals in {@link #globals} whose module or name is longer than this viewer keeps: only their start was checked. */
+    public final Set<Global> cutNames = new LinkedHashSet<>();
     /** Why each risky name in {@link #globals} is risky ({@link Safety#reason}), worked out once while reading. */
     public final Map<Global, String> reasons = new HashMap<>();
     /** Top-level joblib arrays whose raw bytes were read the way joblib.load reads them; pickle.load reads them as opcodes. */
@@ -462,6 +462,7 @@ public final class PickleParser {
     if (depth == 0 && lim.joblibArrays && n.kind != Kind.GLOBAL && (n.mayWrap || n.kind == Kind.ARRAY && Known.isJoblibWrapper(n.cls))) {
       throw new ViewerLimit(UNFOLLOWED);
     }
+    n.reused = true;
     return n;
   }
 
@@ -502,8 +503,11 @@ public final class PickleParser {
     if (child.mayWrap) parent.mayWrap = true; // even when the entry itself is not kept
     List<Entry> c = parent.children();
     if (c.size() >= lim.maxChildren) return;
-    // Past the node budget, only small new structures are kept (enough to read joblib array headers), within a reserve.
-    if (r.scanOnly && (!parent.scan || c.size() >= SCAN_CHILDREN || ++r.scanAttached > SCAN_ATTACH)) return;
+    // Past the node budget, only small new structures are kept (enough to read joblib array headers), within a reserve. Always
+    // kept, at most one per container: a first item that is a global (the class copy_reg._reconstructor makes), and the second
+    // item of a tuple when it can be a slot state (see build).
+    boolean needed = c.isEmpty() && child.kind == Kind.GLOBAL || parent.kind == Kind.TUPLE && parent.size == 1 && mayBeSlots(child);
+    if (r.scanOnly && !needed && (!parent.scan || c.size() >= SCAN_CHILDREN || ++r.scanAttached > SCAN_ATTACH)) return;
     // One value attached many times (DUP, the memo) costs an entry each time but no node: entries count against the budget too.
     if (++r.entries > 4L * lim.maxNodes) r.scanOnly = true;
     c.add(new Entry(key, child));
@@ -516,6 +520,7 @@ public final class PickleParser {
 
   private void setItem(PNode dict, PNode k, PNode v) {
     if (k.mayWrap) dict.mayWrap = true;
+    if ("__class__".equals(k.str()) || computed(k)) dict.setsClass = true;
     add(dict, k.inline(100), v);
     dict.size++;
   }
@@ -545,7 +550,6 @@ public final class PickleParser {
 
   private PNode global(String module, String name, boolean cut) {
     Global g = new Global(module, name);
-    if (cut) r.cutNames++;
     if (!r.globals.contains(g)) {
       String why = Safety.reason(g); // once per name, on this reading thread rather than in the view
       int size = r.globals.size();
@@ -556,6 +560,7 @@ public final class PickleParser {
         r.globalsCut = true;
       }
     }
+    if (cut && r.globals.contains(g)) r.cutNames.add(g); // past the globals kept, globalsCut already warns
     PNode n = node(Kind.GLOBAL, g);
     n.mayWrap = g.toString().contains("NumpyArrayWrapper"); // the class, or something reached through it
     return n;
@@ -601,10 +606,29 @@ public final class PickleParser {
     return Known.isJoblibWrapper(n) && !n.slotState;
   }
 
+  /** Values that may be a slot state holding "__class__": a dict (its setsClass tells), or a value only running the pickle gives. */
+  private static boolean mayBeSlots(PNode n) {
+    return n.kind == Kind.DICT || n.kind == Kind.OBJECT || n.kind == Kind.TEXT || n.kind == Kind.GLOBAL;
+  }
+
+  /** Made by one of Cython's __pyx_unpickle_ helpers: an extension object (numpy's SeedSequence in a BitGenerator's state), no mapping. */
+  private static boolean cython(PNode n) {
+    if (n.kind != Kind.OBJECT || !(n.value instanceof Global g)) return false;
+    String name = g.name();
+    return name.startsWith("__pyx_unpickle_", name.lastIndexOf('.') + 1);
+  }
+
   private void build() throws IOException {
     PNode state = pop();
     PNode obj = top();
     if (state.kind != Kind.DICT) obj.slotState = true;
+    // Without __setstate__, joblib.load's unpickler sets each item of a slot state (the second of a 2-tuple state) with
+    // setattr, so "__class__" there can make the object a NumpyArrayWrapper. A state only running the pickle gives may be such a pair.
+    PNode slots = state.kind == Kind.TUPLE && state.size == 2 ? state.child("[1]") : null;
+    if (slots != null && (slots.kind == Kind.DICT ? slots.setsClass : mayBeSlots(slots) && !cython(slots))
+        || state.kind == Kind.OBJECT && !cython(state) || state.kind == Kind.TEXT || state.kind == Kind.GLOBAL) {
+      obj.mayWrap = true;
+    }
     add(obj, "state", state);
     try {
       Known.afterBuild(obj, state);
@@ -624,8 +648,9 @@ public final class PickleParser {
     r.joblibArrays++;
     // joblib.load reads the array from the file itself, which is past the frame BUILD is in, using the wrapper's attributes.
     // Followed only when this BUILD sets them all, from a dict whose keys are plain strings (a later key replaces an earlier
-    // one); a wrapper made by calling its class with arguments may have more from __init__.
-    boolean followed = in.pos >= frameEnd && state.kind == Kind.DICT && state.size == state.childCount()
+    // one); a wrapper made by calling its class with arguments may have more from __init__. A dict fetched again may have
+    // been changed by a call (operator.setitem), and so may a list: shapes are followed as joblib writes them, tuples.
+    boolean followed = in.pos >= frameEnd && state.kind == Kind.DICT && state.size == state.childCount() && !state.reused
         && !(wrapper.child("args") != null && wrapper.cls.equals(String.valueOf(wrapper.value)));
     Map<String, PNode> attrs = new HashMap<>();
     for (Entry e : state.children()) {
@@ -633,7 +658,8 @@ public final class PickleParser {
       attrs.put(e.key(), e.value());
     }
     DType dt = Known.dtypeOf(attrs.get("'dtype'"));
-    long[] shape = Known.ints(attrs.get("'shape'"));
+    PNode shapeNode = attrs.get("'shape'");
+    long[] shape = shapeNode == null || shapeNode.kind == Kind.LIST ? null : Known.ints(shapeNode);
     PNode align = attrs.get("'numpy_array_alignment_bytes'");
     if (!followed || dt == null || shape == null || align != null && computed(align)) throw new ViewerLimit(UNFOLLOWED);
     if (dt.hasObject()) {

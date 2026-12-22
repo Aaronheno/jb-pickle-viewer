@@ -160,12 +160,16 @@ final class Views {
           "Read with pickle.load instead of joblib.load, this file would also reference " + names(List.copyOf(hidden)) + "."));
     }
     if (unchecked) {
-      top.add(banner(EditorNotificationPanel.Status.Warning, "The bytes after this file's joblib arrays were not checked as pickle code, "
-          + "which is how pickle.load would read them. Load it only if you trust its source."));
+      // Says where and why: in scikit-learn models with object arrays, pickle.load reads an array's own pickle in the file's
+      // memo and takes a module name from an object, which only running the file can tell apart from a string.
+      top.add(banner(EditorNotificationPanel.Status.Warning, "Read with pickle.load instead of joblib.load, this file was not fully "
+          + "checked. " + (plain.viewerLimit ? plain.error + " " : "") + "Load it only if you trust its source."));
     }
     int extensionCodes = Math.max(r.extensionCodes, plain == null ? 0 : plain.extensionCodes);
     int computedCalls = Math.max(r.computedCalls, plain == null ? 0 : plain.computedCalls);
-    int cutNames = Math.max(r.cutNames, plain == null ? 0 : plain.cutNames);
+    Set<Global> cut = new LinkedHashSet<>(r.cutNames);
+    if (plain != null) cut.addAll(plain.cutNames);
+    int cutNames = cut.size();
     boolean warned = !risky.isEmpty() || !hiddenRisky.isEmpty() || unchecked || extensionCodes > 0 || computedCalls > 0 || r.globalsCut
         || cutNames > 0;
     if (!warned && r.error != null) {

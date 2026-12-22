@@ -35,6 +35,10 @@ public final class PNode {
   boolean mayWrap;
   /** A BUILD gave it a state other than a dict, which can set any attribute, __class__ too. */
   boolean slotState;
+  /** A dict with a "__class__" key, or a key only running the pickle gives: as a slot state it can set the class. */
+  boolean setsClass;
+  /** Fetched again by GET or DUP, so a call may have changed it since it was made. */
+  boolean reused;
 
   public PNode(Kind kind) { this.kind = kind; }
 

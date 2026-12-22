@@ -30,6 +30,15 @@
     <code>.pt</code> files.</p>
   ]]></description>
   <change-notes><![CDATA[
+    <p>0.1.2: Crafted joblib files that change an array's shape after it is written, or change an object's class
+    through its saved state, no longer get the all-clear: the viewer says where it stopped checking. Protocol 0 and 1
+    pickles with more than about a million values no longer stop with a false warning about a joblib array (files that
+    keep more than a million objects for reuse are still only read up to there). More loaders are on the list, among
+    them joblib.numpy_pickle.load, torch.serialization.load, numpy.lib.format.read_array, joblib's ZNDArrayWrapper and
+    object.__setattr__. Methods that share a builtin's name, such as Model.compile, are no longer flagged; the builtins
+    themselves, and methods called open, still are. Names too long to check are counted once each. When a joblib file cannot be fully checked the
+    way pickle.load reads it, the warning says why. Text files that start like a pickle, such as notes beginning with
+    "N.B.", are no longer opened as pickles.</p>
     <p>0.1.1: The safety summary now also covers joblib files that are loaded with pickle.load: names that only
     pickle.load would reach are listed, with a warning when they can run code. When the viewer stops reading early, or
     meets a joblib array that it recognises it cannot follow, it says the rest was not checked instead of calling the
